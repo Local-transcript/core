@@ -89,7 +89,7 @@ impl Engine {
     pub(crate) fn backend(&self) -> Option<Backend> {
         let mut cached = lock(&self.asr.backend);
         if cached.is_none() {
-            *cached = models::discover_backend(self.config.whisper_cli.as_deref());
+            *cached = models::discover_backend_with(self.config.whisper_cli.as_deref());
         }
         cached.clone()
     }
@@ -101,22 +101,23 @@ impl Engine {
 
 pub fn status(engine: &Engine) -> NativeAsrStatus {
     let dir = engine.models_dir();
-    let models_list = models::collect_models(&dir);
-    let model_dir = dir.is_dir().then(|| dir.to_string_lossy().to_string());
-    match engine.backend() {
+    let backend = engine.backend();
+    let (engines, models_list) = models::collect_models(&dir, backend.as_ref());
+    let model_dir = models::first_existing_model_dir(&dir);
+    match backend {
         Some(b) => NativeAsrStatus {
             available: true,
-            backend: "whisper-cli".to_string(),
-            binary_path: Some(b.path.to_string_lossy().to_string()),
+            bundled: b.bundled,
+            recommended_model: Some(if b.name == "voxtype" { "large-v3-turbo".to_string() } else { models::WHISPER_CLI_FIRST_MODEL.to_string() }),
+            acceleration: models::read_acceleration(&b),
+            gpu: models::read_gpu(&b),
+            backend: b.name,
+            binary_path: Some(b.path),
             version: b.version,
-            engines: Vec::new(),
-            acceleration: None,
-            gpu: models::GpuInfo::default(),
+            engines,
             model_dir,
             models: models_list,
             install_hint: None,
-            bundled: false,
-            recommended_model: Some(models::WHISPER_CLI_FIRST_MODEL.to_string()),
         },
         None => NativeAsrStatus {
             available: false,
@@ -136,7 +137,7 @@ pub fn status(engine: &Engine) -> NativeAsrStatus {
 }
 
 pub fn models_list(engine: &Engine) -> Vec<NativeModel> {
-    models::collect_models(&engine.models_dir())
+    models::collect_models(&engine.models_dir(), engine.backend().as_ref()).1
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,7 +248,9 @@ fn download_to(engine: &Engine, name: &str, dir: &Path, dest: &Path) -> Result<(
 pub struct Prepared {
     wav: PathBuf,
     base: PathBuf,
+    /// whisper-cli: the ggml file. Empty for voxtype, which takes `model`.
     model_path: PathBuf,
+    model: Option<String>,
     language: Option<String>,
 }
 
@@ -296,13 +299,51 @@ pub fn prepare(models_dir: &Path, tmp_dir: &Path, request: &TranscribeRequest, m
     std::fs::create_dir_all(tmp_dir).map_err(|e| format!("Could not create the scratch folder: {e}"))?;
     let base = unique_path(tmp_dir, "asr");
     let wav = PathBuf::from(format!("{}.wav", base.to_string_lossy()));
-    let prepared = Prepared { wav, base, model_path, language: request.language.clone() };
+    let prepared = Prepared { wav, base, model_path, model: request.model.clone(), language: request.language.clone() };
     write_wav(&prepared.wav, &resampled)?;
     Ok(Some(prepared))
 }
 
 /// Queue fairly, then run the CLI. The job belongs to `user`.
 pub async fn transcribe(engine: &Engine, user: &str, request: TranscribeRequest) -> Result<Vec<NativeSegment>, String> {
+    run_queued(engine, user, move |models_dir, tmp_dir, _| prepare(models_dir, tmp_dir, &request, MAX_FILE_AUDIO_SECS)).await
+}
+
+/// Transcribe 16 kHz mono samples prepared by the core's own pipeline
+/// (`crate::pipeline`), queued like any other run.
+pub async fn transcribe_samples(
+    engine: &Engine,
+    user: &str,
+    samples: Vec<f32>,
+    model: Option<String>,
+    language: Option<String>,
+) -> Result<Vec<NativeSegment>, String> {
+    if let Some(m) = model.as_deref().filter(|m| !m.is_empty()) {
+        if !models::valid_model_name(m) {
+            return Err(format!("Invalid model name: {m}"));
+        }
+    }
+    run_queued(engine, user, move |models_dir, tmp_dir, backend| {
+        if samples.is_empty() {
+            return Ok(None);
+        }
+        // voxtype resolves its own models by name.
+        let model_path = if backend.name == "voxtype" { PathBuf::new() } else { resolve_model(models_dir, model.as_deref())? };
+        std::fs::create_dir_all(tmp_dir).map_err(|e| format!("Could not create the scratch folder: {e}"))?;
+        let base = unique_path(tmp_dir, "asr");
+        let wav = PathBuf::from(format!("{}.wav", base.to_string_lossy()));
+        let prepared = Prepared { wav, base, model_path, model, language };
+        write_wav(&prepared.wav, &samples)?;
+        Ok(Some(prepared))
+    })
+    .await
+}
+
+async fn run_queued(
+    engine: &Engine,
+    user: &str,
+    prepare: impl FnOnce(&Path, &Path, &Backend) -> Result<Option<Prepared>, String> + Send + 'static,
+) -> Result<Vec<NativeSegment>, String> {
     let backend = engine.backend().ok_or_else(|| "No transcription backend available".to_string())?;
     let guard = engine.asr.jobs.register(user);
     let (models_dir, tmp_dir) = (engine.models_dir(), engine.tmp_dir());
@@ -322,10 +363,9 @@ pub async fn transcribe(engine: &Engine, user: &str, request: TranscribeRequest)
     tokio::task::spawn_blocking(move || {
         let _slot = permit; // released when the CLI is done
         let _guard = guard;
-        let Some(prepared) = prepare(&models_dir, &tmp_dir, &request, MAX_FILE_AUDIO_SECS)? else {
+        let Some(prepared) = prepare(&models_dir, &tmp_dir, &backend)? else {
             return Ok(Vec::new());
         };
-        drop(request);
         run_whisper(&backend, &prepared, &ctl)
     })
     .await
@@ -339,6 +379,9 @@ pub fn cancel(engine: &Engine, user: &str) {
 }
 
 pub fn run_whisper(backend: &Backend, p: &Prepared, ctl: &JobCtl) -> Result<Vec<NativeSegment>, String> {
+    if backend.name == "voxtype" {
+        return run_voxtype(backend, p, ctl);
+    }
     let base_str = p.base.to_string_lossy().to_string();
     let mut args: Vec<String> = vec![
         "-m".into(),
@@ -357,27 +400,86 @@ pub fn run_whisper(backend: &Backend, p: &Prepared, ctl: &JobCtl) -> Result<Vec<
             args.push(lang.to_string());
         }
     }
-    run_child(ctl, &backend.path, &args)?;
+    run_child(ctl, Path::new(&backend.path), &args)?;
     let json_path = format!("{base_str}.json");
     let text = std::fs::read_to_string(&json_path)
         .map_err(|_| "whisper.cpp did not produce transcript output.".to_string())?;
     parse_whisper_json(&text)
 }
 
-/// Model file for a plain model name (or the best installed one when none is given).
+/// voxtype prints one plain transcript per file (no timestamps): one segment
+/// spanning the audio. Ported from the desktop shell's `transcribe_voxtype`.
+fn run_voxtype(backend: &Backend, p: &Prepared, ctl: &JobCtl) -> Result<Vec<NativeSegment>, String> {
+    let mut args: Vec<String> = Vec::new();
+    if let Some(model) = p.model.as_deref().filter(|m| !m.is_empty() && !m.ends_with(".bin") && !m.contains('/')) {
+        args.extend(["--model".into(), model.to_string()]);
+    }
+    if let Some(language) = p.language.as_deref().filter(|l| !l.is_empty()) {
+        args.extend(["--language".into(), language.to_string()]);
+    }
+    args.extend(["transcribe".into(), p.wav.to_string_lossy().to_string()]);
+    let stdout = run_child(ctl, Path::new(&backend.path), &args)?;
+    let transcript = extract_voxtype_transcript(&stdout);
+    if transcript.is_empty() {
+        return Ok(Vec::new());
+    }
+    let frames = std::fs::metadata(&p.wav).map(|m| m.len().saturating_sub(44) / 2).unwrap_or(0);
+    Ok(vec![NativeSegment { start_ms: 0.0, end_ms: frames as f64 * 1000.0 / TARGET_SAMPLE_RATE as f64, text: transcript }])
+}
+
+/// The last line of voxtype's output that is not a log line.
+fn extract_voxtype_transcript(stdout: &str) -> String {
+    let cleaned = strip_ansi(stdout);
+    let mut last = String::new();
+    for raw in cleaned.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.contains(" INFO ") || line.contains(" WARN ") || line.contains("ERROR ") {
+            continue;
+        }
+        if line.starts_with("whisper_") || line.starts_with("Loading audio file") || line.starts_with("Audio format") || line.starts_with("Processing ") {
+            continue;
+        }
+        last = line.to_string();
+    }
+    last
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    chars.next();
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Model file for a plain model name (or the best installed one when none is
+/// given), searched in the core's folder first, then the usual whisper folders.
 fn resolve_model(dir: &Path, model: Option<&str>) -> Result<PathBuf, String> {
+    let dirs = models::model_dirs(dir);
     let candidates: Vec<String> = match model.filter(|m| !m.is_empty()) {
         Some(m) => vec![format!("ggml-{m}.bin"), format!("{m}.bin")],
         None => {
-            let mut all: Vec<String> = std::fs::read_dir(dir)
-                .map(|rd| {
-                    rd.flatten()
-                        .filter_map(|e| e.file_name().into_string().ok())
-                        .filter(|n| n.starts_with("ggml-") && n.ends_with(".bin"))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut all: Vec<String> = dirs
+                .iter()
+                .filter_map(|d| std::fs::read_dir(d).ok())
+                .flat_map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()))
+                .filter(|n| n.starts_with("ggml-") && n.ends_with(".bin"))
+                .collect();
             all.sort();
+            all.dedup();
             if let Some(i) = all.iter().position(|n| n == "ggml-base.en.bin") {
                 let base = all.remove(i);
                 all.insert(0, base);
@@ -385,11 +487,15 @@ fn resolve_model(dir: &Path, model: Option<&str>) -> Result<PathBuf, String> {
             all
         }
     };
-    candidates
-        .iter()
-        .map(|name| dir.join(name))
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("Whisper model '{}' is not installed on this server.", model.unwrap_or("<default>")))
+    for d in &dirs {
+        for name in &candidates {
+            let candidate = d.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!("Whisper model '{}' is not installed.", model.unwrap_or("<default>")))
 }
 
 fn parse_whisper_json(text: &str) -> Result<Vec<NativeSegment>, String> {
@@ -446,7 +552,8 @@ fn parse_timestamp(raw: &str) -> f64 {
 // Child process runner (killable, with timeout)
 // ---------------------------------------------------------------------------
 
-fn run_child(ctl: &JobCtl, program: &Path, args: &[String]) -> Result<(), String> {
+/// Run the CLI (killable, bounded); returns its stdout.
+fn run_child(ctl: &JobCtl, program: &Path, args: &[String]) -> Result<String, String> {
     if ctl.is_cancelled() {
         return Err("Transcription cancelled".to_string());
     }
@@ -460,6 +567,7 @@ fn run_child(ctl: &JobCtl, program: &Path, args: &[String]) -> Result<(), String
             thread::spawn(move || {
                 let mut buf = Vec::new();
                 let _ = p.read_to_end(&mut buf);
+                buf
             })
         })
     };
@@ -498,13 +606,17 @@ fn run_child(ctl: &JobCtl, program: &Path, args: &[String]) -> Result<(), String
     };
     // Only wait for the pipe readers after a normal exit: a killed child's
     // grandchildren may still hold the pipes open.
+    let mut stdout = Vec::new();
     if outcome.is_ok() {
-        for h in [out_h, err_h].into_iter().flatten() {
+        if let Some(h) = out_h {
+            stdout = h.join().unwrap_or_default();
+        }
+        if let Some(h) = err_h {
             let _ = h.join();
         }
     }
     // whisper.cpp may exit non-zero yet leave output; the caller decides by the JSON.
-    outcome.map(|_| ())
+    outcome.map(|_| String::from_utf8_lossy(&stdout).into_owned())
 }
 
 // ---------------------------------------------------------------------------

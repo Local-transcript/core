@@ -311,6 +311,23 @@ pub fn live_take() -> Vec<u8> {
     bytes
 }
 
+/// Encode 48 kHz mono samples as the recorder's chunk files in `dir`
+/// (imports, tests). Returns the number of chunks.
+pub fn write_chunks(dir: &std::path::Path, pcm48: &[f32]) -> Result<u32, String> {
+    let buffer = Arc::new(capture::InputBuffer::unpaced());
+    let input = (Input::new(Role::Microphone, buffer.clone()), stats::InputSettings::default());
+    let mut engine = Engine::new(vec![input], ChunkStore::new(dir.to_path_buf(), None), false, 1)?;
+    for block in pcm48.chunks(480) {
+        buffer.push(block, None);
+        while engine.frame_ready() {
+            engine.frame();
+        }
+    }
+    engine.mix_until(buffer.lock().cursor());
+    engine.finish();
+    Ok(engine.store.written())
+}
+
 /// Decode an Ogg Opus file to mono 16-bit little-endian PCM at `rate`.
 pub fn decode_pcm(data: &[u8], rate: u32) -> Result<Vec<u8>, String> {
     if ![8_000, 12_000, 16_000, 24_000, 48_000].contains(&rate) {

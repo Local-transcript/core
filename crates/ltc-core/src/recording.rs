@@ -224,7 +224,7 @@ pub fn recover_unfinished(data_dir: &std::path::Path) -> Result<Vec<String>, Str
     let mut conn = db::open(data_dir)?;
     let mut recovered = Vec::new();
     for m in db::get_all(&conn, "meetings")? {
-        if m.get("endedAt").is_some_and(|v| !v.is_null()) || m.get("unfinished").and_then(Value::as_bool) == Some(true) {
+        if m.get("endedAt").is_some_and(|v| !v.is_null()) {
             continue;
         }
         let Some(id) = m.get("id").and_then(Value::as_str).map(String::from) else { continue };
@@ -233,6 +233,8 @@ pub fn recover_unfinished(data_dir: &std::path::Path) -> Result<Vec<String>, Str
         patch.insert("unfinished".into(), json!(true));
         patch.insert("durationMs".into(), json!(chunks as u64 * CHUNK_MS));
         patch.insert("durationEstimated".into(), json!(true));
+        let started = m.get("startedAt").and_then(Value::as_u64).unwrap_or(0);
+        patch.insert("endedAt".into(), json!(started + chunks as u64 * CHUNK_MS));
         db::patch(&mut conn, "meetings", &id, patch)?;
         recovered.push(id);
     }

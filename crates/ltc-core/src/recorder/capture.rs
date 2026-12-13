@@ -126,8 +126,7 @@ impl InputBuffer {
         self.start.get().map_or(0, |s| (s.elapsed().as_secs_f64() * RATE as f64) as u64)
     }
 
-    /// For tests that queue audio faster than real time: no gaps, no drops.
-    #[cfg(test)]
+    /// Audio queued faster than real time (encoding files, tests): no gaps, no drops.
     pub fn unpaced() -> Self {
         let mut b = Self::new(0);
         b.gap = u64::MAX / 4;

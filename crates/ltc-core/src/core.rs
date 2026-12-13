@@ -41,8 +41,9 @@ impl CoreConfig {
 }
 
 pub struct Core {
-    engine: Arc<Engine>,
-    ctx: UserCtx,
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) ctx: UserCtx,
+    pub(crate) transcriptions: crate::transcription::Transcriptions,
     events: broadcast::Sender<Value>,
     started: Instant,
     /// Long calls in flight (transcription, downloads, diarization).
@@ -71,8 +72,10 @@ impl Core {
         let ctx = UserCtx { user_id: "local".into(), user_dir: config.data_dir, is_admin: true, quota_bytes: 0 };
         // Recordings a crash interrupted: unfinished, with what their chunks hold.
         crate::recording::recover_unfinished(&ctx.user_dir)?;
+        // Transcriptions the last core did not finish.
+        crate::transcription::recover_interrupted(&ctx.user_dir)?;
         let (events, _) = broadcast::channel(1024);
-        Ok(Arc::new(Self { engine, ctx, events, started: Instant::now(), busy: AtomicUsize::new(0) }))
+        Ok(Arc::new(Self { engine, ctx, transcriptions: Default::default(), events, started: Instant::now(), busy: AtomicUsize::new(0) }))
     }
 
     pub fn data_dir(&self) -> &std::path::Path {
@@ -93,7 +96,7 @@ impl Core {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::SeqCst) > 0 || crate::recorder::is_recording()
+        self.busy.load(Ordering::SeqCst) > 0 || crate::recorder::is_recording() || self.transcriptions.any_running()
     }
 
     /// Run one API method.
@@ -296,6 +299,7 @@ impl Core {
             }
 
             m if m.starts_with("recording.") || m.starts_with("audio.") => self.recording(m, params, binary).await,
+            m if m.starts_with("transcription.") => ok(self.transcription(m, params).await?),
 
             "asr.transcribe" => {
                 self.emit("job.progress", json!({ "job": "transcription", "stage": "transcribing" }));
@@ -429,7 +433,7 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe",
         ];
         for m in ltc_protocol::METHODS {
-            let in_recording = m.name.starts_with("recording.") || m.name.starts_with("audio.");
+            let in_recording = ["recording.", "audio.", "transcription."].iter().any(|p| m.name.starts_with(p));
             assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }

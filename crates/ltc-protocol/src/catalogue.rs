@@ -101,6 +101,19 @@ pub static METHODS: &[Method] = &[
     m("recording.monitorStop", "Release the monitored inputs.", &[], "null"),
     Method { binary_in: true, binary_out: true, ..m("audio.decode", "Decode Ogg Opus (binary part) to mono s16le PCM.", &[o("rate", "integer", "8000 | 12000 | 16000 (default) | 24000 | 48000")], "{bytes}") },
     Method { binary_out: true, ..m("audio.pcm", "A meeting's recording decoded to mono s16le PCM (Ogg Opus recordings).", &[p("meetingId", "string", "meeting id"), o("rate", "integer", "8000 | 12000 | 16000 (default) | 24000 | 48000")], "{bytes, sampleRate}") },
+    // --- transcription (whole meetings, in the core) -------------------------
+    m(
+        "transcription.start",
+        "Transcribe a finished meeting: decode, preprocess, chunk, run the CLI, commit. Runs are queued one at a time.",
+        &[
+            p("meetingId", "string", "meeting id"),
+            o("model", "string", "model name (default: setting transcription.model, else the best installed)"),
+            o("language", "string", "auto | en | … (default: setting transcription.language)"),
+            o("wait", "boolean", "answer when done instead of at once (watch `job.progress` otherwise)"),
+        ],
+        "{meetingId, started} | {meetingId, segments} with wait",
+    ),
+    m("transcription.cancel", "Cancel a meeting's transcription; the previous status comes back.", &[p("meetingId", "string", "meeting id")], "null"),
     // --- models + ASR -------------------------------------------------------
     m("models.status", "Transcription backend, acceleration and the recommended model.", &[], "NativeAsrStatus"),
     m("models.list", "Installed models.", &[], "NativeModel[]"),
@@ -130,7 +143,7 @@ pub static EVENTS: &[(&str, &str)] = &[
     ("model.download", "{name, received, total, done}"),
     ("recording.state", "{meetingId, state: recording|paused|error|stopped, error?, errorKind?}"),
     ("recording.levels", "{meetingId, state, elapsedMs, levels (dBFS per input), chunks, unsavedChunks}: 4 times a second while recording"),
-    ("job.progress", "{job: transcription|diarize|live, meetingId?, stage, percent?}"),
+    ("job.progress", "{job: transcription|diarize|live, meetingId?, stage: queued|loading-model|decoding-audio|transcribing|saving|done|failed|cancelled, percent?, error?}"),
 ];
 
 pub fn method(name: &str) -> Option<&'static Method> {
