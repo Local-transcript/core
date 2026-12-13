@@ -119,11 +119,7 @@ fn decode_container(data: &[u8], rate: u32) -> Result<Vec<i16>, String> {
     let mut mono: Vec<f32> = Vec::new();
     let mut source_rate = params.sample_rate.unwrap_or(48_000);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
-    loop {
-        let packet = match format.next_packet() {
-            Ok(p) => p,
-            Err(_) => break,
-        };
+    while let Ok(packet) = format.next_packet() {
         if packet.track_id() != track.id {
             continue;
         }
