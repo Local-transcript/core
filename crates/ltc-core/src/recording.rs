@@ -76,7 +76,9 @@ impl Core {
             "audio.decode" => {
                 let rate = rate_param(&params)?;
                 let data = binary.unwrap_or_default();
-                let pcm = off(move || recorder::decode_pcm(&data, rate)).await?.map_err(failed)?;
+                let pcm = off(move || crate::decode::decode_to_mono(&data, rate).map(|p| p.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>()))
+                    .await?
+                    .map_err(failed)?;
                 Ok((json!({ "sampleRate": rate }), Some(pcm)))
             }
             "audio.pcm" => {
@@ -92,10 +94,8 @@ impl Core {
                     for p in paths {
                         data.extend(std::fs::read(&p).map_err(|e| format!("Could not read {}: {e}", p.display()))?);
                     }
-                    if !data.starts_with(b"OggS") {
-                        return Err("Only Ogg Opus recordings can be decoded by the core yet.".into());
-                    }
-                    recorder::decode_pcm(&data, rate)
+                    let pcm = crate::decode::decode_to_mono(&data, rate)?;
+                    Ok(pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>())
                 })
                 .await?
                 .map_err(failed)?;

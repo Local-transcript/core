@@ -62,15 +62,21 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
   restores `completed`/`not_started`, failures keep `transcriptionError`, runs a
   crash interrupted are repaired at startup. Text-only backends (voxtype) get
   speech chunks; whisper-cli gets 10-minute windows with its own timestamps.
-- Only Ogg Opus recordings decode in the core yet; legacy WebM/MP4 (webview
-  recorder) need the demuxer that comes with the migration import.
+- `decode.rs`: Ogg Opus via libopus; WebM/MP4 Opus (the webview recorder) via
+  symphonia + libopus (WebKitGTK writes the EBML header twice: skipped; MP4's
+  `dOps` pre-skip is big-endian); AAC/MP3/WAV/FLAC via symphonia with a
+  windowed-sinc low-pass before resampling.
+- `migrate.rs`: `migrate.scan` / `migrate.importFiles` copy the desktop app's
+  native recordings and `settings.json` (never changing the old app). Meetings and
+  transcripts live in its WebKit IndexedDB, which only a webview can read: the UI
+  pushes them with `db.put` / `db.commitTranscript` / `recordings.writeChunk`.
 
 ## Next milestones (plan: core/UI split)
 1. ✅ Skeleton: protocol, `ltcd`, `ltc`, service install, schema.
 2. ✅ Recording (`recording.*`, `audio.*`), pipeline port (bit-exact plans),
-   `transcription.start|cancel`, voxtype. Still open: the migration import from
-   the desktop app (IndexedDB/OPFS + native store) with WebM/MP4 decoding, and
-   the `ui` repo.
+   `transcription.start|cancel`, voxtype, `migrate.*` (files), WebM/MP4/AAC
+   decoding. Still open: the `ui` repo, whose first screen pushes the old
+   IndexedDB/OPFS data into the core.
 2b. CLI mode: ✅ `ltc record start|pause|resume|stop|status` (attached level meter,
    Ctrl+C saves), ✅ `ltc transcribe <id>` (progress, Ctrl+C cancels), ✅ `ltc devices`;
    open: core-only packages, then `ltc tui` (ratatui).

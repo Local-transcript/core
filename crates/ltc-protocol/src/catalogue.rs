@@ -114,6 +114,14 @@ pub static METHODS: &[Method] = &[
         "{meetingId, started} | {meetingId, segments} with wait",
     ),
     m("transcription.cancel", "Cancel a meeting's transcription; the previous status comes back.", &[p("meetingId", "string", "meeting id")], "null"),
+    // --- migration from the desktop app -------------------------------------
+    m("migrate.scan", "What the desktop app (io.localtranscribe.app) left that the core can import: native recordings, settings.", &[], "{found, dataDir, configDir, recordings, settingsKeys, importedAt}"),
+    m(
+        "migrate.importFiles",
+        "Copy the desktop app's native recordings and settings into the core (the old app is not changed). Meetings and transcripts come from its webview, pushed with db.*.",
+        &[],
+        "{recordingsCopied, recordingsSkipped, settingsImported, importedAt}",
+    ),
     // --- models + ASR -------------------------------------------------------
     m("models.status", "Transcription backend, acceleration and the recommended model.", &[], "NativeAsrStatus"),
     m("models.list", "Installed models.", &[], "NativeModel[]"),

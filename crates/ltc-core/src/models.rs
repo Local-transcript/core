@@ -81,6 +81,7 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg_attr(windows, allow(unused_mut))]
 fn path_dirs() -> Vec<PathBuf> {
     // split_paths uses ';' on Windows and ':' everywhere else.
     let mut dirs: Vec<PathBuf> = match std::env::var_os("PATH") {

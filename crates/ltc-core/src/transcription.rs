@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::core::Core;
 use crate::pipeline::{self, ChunkPlan, SAMPLE_RATE};
-use crate::{asr, db, recorder, recordings};
+use crate::{asr, db, recordings};
 
 /// Shown for a run the core did not survive.
 pub const INTERRUPTED_REASON: &str = "Transcription was interrupted (the core stopped). Retry to run it again.";
@@ -273,10 +273,7 @@ fn decode_track(user_dir: &std::path::Path, meeting_id: &str, track: &str) -> Re
     for p in recordings::track_paths(user_dir, meeting_id, track)? {
         data.extend(std::fs::read(&p).map_err(|e| format!("Could not read {}: {e}", p.display()))?);
     }
-    if !data.starts_with(b"OggS") {
-        return Err("This recording was made by the old in-window recorder (WebM/MP4); the core cannot decode it yet.".into());
-    }
-    let pcm = recorder::decode(&data, SAMPLE_RATE)?;
+    let pcm = crate::decode::decode_to_mono(&data, SAMPLE_RATE)?;
     Ok(pipeline::pcm_to_asr_input(&pcm))
 }
 
@@ -326,7 +323,7 @@ mod tests {
         db::put(&mut db::open(&data).unwrap(), "meetings", &json!({ "id": "m1", "title": "t", "createdAt": 1, "startedAt": 1, "endedAt": 2, "transcriptionStatus": "failed", "transcriptionError": "old" })).unwrap();
         // 7 s of a modulated tone at 48 kHz.
         let pcm: Vec<f32> = (0..48_000 * 7).map(|i| 0.4 * (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin()).collect();
-        assert_eq!(recorder::write_chunks(&recordings::root(&data).join("m1"), &pcm).unwrap(), 2);
+        assert_eq!(crate::recorder::write_chunks(&recordings::root(&data).join("m1"), &pcm).unwrap(), 2);
 
         let mut events = core.subscribe();
         let (reply, _) = core.call("transcription.start", json!({ "meetingId": "m1", "wait": true }), None).await.unwrap();

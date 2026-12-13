@@ -19,6 +19,8 @@ use serde_json::Value;
 
 mod asr;
 pub mod core;
+pub mod decode;
+pub mod migrate;
 pub mod paths;
 pub mod pipeline;
 mod calendar;

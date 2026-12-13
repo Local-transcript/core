@@ -24,3 +24,5 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # Native recording (Opus = libopus, built with cmake).
 cpal = { version = "0.18", features = ["pulseaudio"] }
 opus = "0.4"
+# Older recordings (WebM/MP4 from the webview recorder) and imported files.
+symphonia = { version = "0.5", default-features = false, features = ["mkv", "isomp4", "aac", "mp3", "wav", "pcm", "flac", "ogg", "vorbis"] }

@@ -300,6 +300,15 @@ impl Core {
 
             m if m.starts_with("recording.") || m.starts_with("audio.") => self.recording(m, params, binary).await,
             m if m.starts_with("transcription.") => ok(self.transcription(m, params).await?),
+            "migrate.scan" | "migrate.importFiles" => {
+                let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
+                let scan = method == "migrate.scan";
+                let out = blocking(move || if scan { Ok(crate::migrate::scan(&dir, &key)) } else { crate::migrate::import_files(&dir, &key) }).await?;
+                if !scan {
+                    self.emit("settings.changed", json!({ "key": crate::migrate::DONE_KEY }));
+                }
+                ok(out)
+            }
 
             "asr.transcribe" => {
                 self.emit("job.progress", json!({ "job": "transcription", "stage": "transcribing" }));
@@ -430,7 +439,7 @@ mod tests {
         let handled_here = [
             "core.hello", "core.status", "core.shutdown", "events.subscribe", "settings.get", "settings.set",
             "meetings.list", "meetings.get", "meetings.search", "meetings.rename", "meetings.delete",
-            "recordings.read", "models.download", "diarize.run", "asr.transcribe",
+            "recordings.read", "models.download", "diarize.run", "asr.transcribe", "migrate.scan", "migrate.importFiles",
         ];
         for m in ltc_protocol::METHODS {
             let in_recording = ["recording.", "audio.", "transcription."].iter().any(|p| m.name.starts_with(p));
