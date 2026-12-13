@@ -1,7 +1,7 @@
 # AGENTS.md — local-transcript-core
 
 The core of Local Transcript: **all the work, no UI**. Clients (the desktop app
-in `<org>/ui`, `ltc`, scripts) reach it only through the API in
+in `local-transcript/ui`, `ltc`, scripts) reach it only through the API in
 `crates/ltc-protocol`. The model is herdr's `hc` / herdr-core: the service keeps
 running when every window is closed.
 
