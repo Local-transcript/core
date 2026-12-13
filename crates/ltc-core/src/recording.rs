@@ -112,7 +112,15 @@ impl Core {
         }
         let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
         let now = now_ms();
-        let id = new_id();
+        // A client that keeps its own meeting record (the desktop UI's store)
+        // passes its id; otherwise the core names a new meeting.
+        let given = text("meetingId");
+        if let Some(g) = &given {
+            if !recordings::valid_segment(g) {
+                return Err(RpcError::new(ltc_protocol::codes::INVALID_PARAMS, format!("Invalid meeting id: {g}")));
+            }
+        }
+        let id = given.clone().unwrap_or_else(new_id);
         let request = recorder::StartRequest {
             meeting_id: id.clone(),
             mode: mode.clone(),
@@ -120,7 +128,7 @@ impl Core {
             output: text("output"),
             mirror_path: text("mirrorPath").map(Into::into),
             live: params.get("live").and_then(Value::as_bool).unwrap_or(false),
-            started_at: now,
+            started_at: params.get("startedAt").and_then(Value::as_u64).unwrap_or(now),
         };
         let root = recordings::root(self.data_dir());
         let reply = off(move || recorder::start(&root, request)).await?.map_err(failed)?;
@@ -141,7 +149,16 @@ impl Core {
         }
         let dir = self.data_dir().to_path_buf();
         let record = meeting.clone();
-        if let Err(e) = off(move || db::put(&mut db::open(&dir)?, "meetings", &record)).await?.map_err(failed) {
+        // Keep a record the client already wrote; create one otherwise.
+        let put = move || -> Result<(), String> {
+            let mut conn = db::open(&dir)?;
+            let id = record["id"].as_str().unwrap_or_default();
+            if db::get(&conn, "meetings", id)?.is_null() {
+                db::put(&mut conn, "meetings", &record)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = off(put).await?.map_err(failed) {
             // No record, no recording: never leave audio nobody can find.
             let _ = off(recorder::stop).await;
             let dir = self.data_dir().to_path_buf();
@@ -204,7 +221,7 @@ impl Core {
         self.emit("recording.state", json!({ "meetingId": id, "state": "stopped" }));
         self.emit("meeting.changed", json!({ "id": id, "change": "updated" }));
         Ok(json!({
-            "meetingId": id, "durationMs": reply.duration_ms, "chunkCount": reply.chunk_count,
+            "meetingId": id, "mimeType": reply.mime_type, "durationMs": reply.duration_ms, "chunkCount": reply.chunk_count,
             "unsavedChunks": reply.unsaved_chunks, "mirrorOk": reply.mirror_ok, "diagnostics": reply.diagnostics,
         }))
     }
