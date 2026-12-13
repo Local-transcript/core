@@ -1,6 +1,8 @@
 //! The local socket: a Unix domain socket (0600, in a 0700 folder) or, on
 //! Windows, a named pipe that only this user can open.
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 #[cfg(unix)]
 pub struct Listener {

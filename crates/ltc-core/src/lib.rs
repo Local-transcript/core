@@ -426,5 +426,6 @@ pub async fn delete_user_data(engine: &Engine, ctx: &UserCtx) -> Result<(), Stri
     .map_err(|e| format!("Delete task failed: {e}"))?
 }
 
-#[cfg(test)]
+// The engine tests fake whisper-cli and the diarizer with shell scripts (Unix).
+#[cfg(all(test, unix))]
 mod tests;
