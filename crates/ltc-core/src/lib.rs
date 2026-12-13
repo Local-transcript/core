@@ -27,6 +27,8 @@ mod jobs;
 mod live;
 mod models;
 pub mod proc;
+pub mod recorder;
+pub mod recording;
 mod queue;
 mod recordings;
 mod settings;

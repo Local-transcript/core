@@ -20,3 +20,7 @@ ipnet = "2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tempfile = "3"
 url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Native recording (Opus = libopus, built with cmake).
+cpal = { version = "0.18", features = ["pulseaudio"] }
+opus = "0.4"

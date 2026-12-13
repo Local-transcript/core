@@ -66,6 +66,8 @@ async fn run() -> Result<(), String> {
             _ = shutdown.notified() => break,
         }
     }
+    // A running recording is saved, never lost, when the core stops.
+    core.finish_recording().await;
     core.emit("core.stopping", json!({}));
     // Let subscribers receive core.stopping.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;

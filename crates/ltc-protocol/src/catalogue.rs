@@ -74,6 +74,33 @@ pub static METHODS: &[Method] = &[
     m("recordings.list", "Tracks and chunk names of a recording.", &[p("meetingId", "string", "meeting id")], "{track, chunks}[]"),
     Method { binary_out: true, ..m("recordings.read", "A track's audio: every chunk, concatenated.", &[p("meetingId", "string", "meeting id"), o("track", "string", "track ('' = the single track)")], "{bytes}") },
     m("recordings.delete", "Delete a recording's files.", &[p("meetingId", "string", "meeting id")], "null"),
+    // --- recording (native capture in the core) -----------------------------
+    m("recording.devices", "Microphones and outputs the recorder can use.", &[], "{host, inputs, outputs, systemAudio}"),
+    m(
+        "recording.start",
+        "Create a meeting and start recording it. One recording at a time.",
+        &[
+            p("mode", "string", "speaker (microphone) | device (system sound) | dual (both, mixed)"),
+            o("title", "string", "meeting title (default: Meeting <date time>)"),
+            o("microphone", "string", "microphone id or name (default: the system's)"),
+            o("output", "string", "output to record system sound from (default: the system's)"),
+            o("live", "boolean", "keep 16 kHz audio for live transcription (`recording.liveTake`)"),
+            o("agenda", "object", "MeetingAgenda {items, updatedAt}"),
+            o("mirrorPath", "string", "also append the audio to this file while recording"),
+        ],
+        "{meetingId, mimeType, inputs}",
+    ),
+    m("recording.pause", "Pause the running recording.", &[], "null"),
+    m("recording.resume", "Resume the paused recording.", &[], "null"),
+    m("recording.status", "State, elapsed time, levels and errors of the recording.", &[o("diagnostics", "boolean", "include audio diagnostics")], "RecorderStatus"),
+    m("recording.retry", "Write chunks held after a storage error again.", &[], "boolean (true = nothing held)"),
+    Method { binary_out: true, ..m("recording.liveTake", "Audio recorded since the last call: 16 kHz mono s16le.", &[], "{bytes}") },
+    m("recording.stop", "Stop and save the recording; the meeting gets its duration and diagnostics.", &[], "{meetingId, durationMs, chunkCount, unsavedChunks, mirrorOk, diagnostics}"),
+    m("recording.monitorStart", "Show input levels without recording (replaces a running monitor).", &[p("inputs", "array", "[{role: microphone|device, device?}]")], "integer (inputs opened)"),
+    m("recording.monitorPoll", "Peak level (0..1) of each monitored input since the last poll.", &[], "number[]"),
+    m("recording.monitorStop", "Release the monitored inputs.", &[], "null"),
+    Method { binary_in: true, binary_out: true, ..m("audio.decode", "Decode Ogg Opus (binary part) to mono s16le PCM.", &[o("rate", "integer", "8000 | 12000 | 16000 (default) | 24000 | 48000")], "{bytes}") },
+    Method { binary_out: true, ..m("audio.pcm", "A meeting's recording decoded to mono s16le PCM (Ogg Opus recordings).", &[p("meetingId", "string", "meeting id"), o("rate", "integer", "8000 | 12000 | 16000 (default) | 24000 | 48000")], "{bytes, sampleRate}") },
     // --- models + ASR -------------------------------------------------------
     m("models.status", "Transcription backend, acceleration and the recommended model.", &[], "NativeAsrStatus"),
     m("models.list", "Installed models.", &[], "NativeModel[]"),
@@ -101,6 +128,8 @@ pub static EVENTS: &[(&str, &str)] = &[
     ("meeting.changed", "{id, change: created|updated|deleted|transcript}"),
     ("settings.changed", "{key}"),
     ("model.download", "{name, received, total, done}"),
+    ("recording.state", "{meetingId, state: recording|paused|error|stopped, error?, errorKind?}"),
+    ("recording.levels", "{meetingId, state, elapsedMs, levels (dBFS per input), chunks, unsavedChunks}: 4 times a second while recording"),
     ("job.progress", "{job: transcription|diarize|live, meetingId?, stage, percent?}"),
 ];
 

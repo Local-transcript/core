@@ -1,0 +1,287 @@
+//! `recording.*` and `audio.*`: the core records natively (see `recorder`),
+//! owns the meeting record from the first second and publishes
+//! `recording.state` / `recording.levels` events, so any client (GUI, `ltc`,
+//! TUI) can show a running recording or stop it.
+use std::sync::Arc;
+use std::time::Duration;
+
+use ltc_protocol::RpcError;
+use serde_json::{json, Map, Value};
+
+use crate::core::Core;
+use crate::{db, recorder, recordings};
+
+/// Chunk files are 5 s each (`recorder::engine`): recovered durations.
+const CHUNK_MS: u64 = 5_000;
+const LEVELS_EVERY: Duration = Duration::from_millis(250);
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// A random UUID v4 (meeting ids are UUIDs, like the desktop app's).
+pub fn new_id() -> String {
+    use chacha20poly1305::aead::rand_core::RngCore;
+    let mut b = [0u8; 16];
+    chacha20poly1305::aead::OsRng.fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// `Meeting <date time>` in local time, like the desktop app names untitled meetings.
+fn default_title(ms: u64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_millis_opt(ms as i64).single() {
+        Some(t) => format!("Meeting {}", t.format("%Y-%m-%d %H:%M")),
+        None => "Meeting".into(),
+    }
+}
+
+fn failed(e: impl Into<String>) -> RpcError {
+    RpcError::failed(e)
+}
+
+impl Core {
+    pub(crate) async fn recording(self: &Arc<Self>, method: &str, params: Value, binary: Option<Vec<u8>>) -> Result<(Value, Option<Vec<u8>>), RpcError> {
+        let ok = |v: Value| Ok((v, None));
+        match method {
+            "recording.devices" => ok(json!(off(recorder::devices).await?)),
+            "recording.start" => ok(self.start_recording(params).await?),
+            "recording.pause" | "recording.resume" => {
+                let paused = method == "recording.pause";
+                off(move || recorder::set_paused(paused)).await?.map_err(failed)?;
+                let status = recorder::status(false);
+                self.emit("recording.state", json!({ "meetingId": status.meeting_id, "state": status.state }));
+                ok(Value::Null)
+            }
+            "recording.status" => {
+                let diagnostics = params.get("diagnostics").and_then(Value::as_bool).unwrap_or(false);
+                ok(json!(off(move || recorder::status(diagnostics)).await?))
+            }
+            "recording.retry" => ok(json!(off(recorder::retry).await?)),
+            "recording.liveTake" => Ok((Value::Null, Some(recorder::live_take()))),
+            "recording.stop" => ok(self.stop_recording().await?),
+            "recording.monitorStart" => {
+                let inputs: Vec<recorder::monitor::MonitorInput> =
+                    serde_json::from_value(params["inputs"].clone()).map_err(|e| RpcError::new(ltc_protocol::codes::INVALID_PARAMS, format!("inputs: {e}")))?;
+                ok(json!(off(move || recorder::monitor::start(inputs)).await?.map_err(failed)?))
+            }
+            "recording.monitorPoll" => ok(json!(recorder::monitor::poll())),
+            "recording.monitorStop" => {
+                off(recorder::monitor::stop).await?;
+                ok(Value::Null)
+            }
+            "audio.decode" => {
+                let rate = rate_param(&params)?;
+                let data = binary.unwrap_or_default();
+                let pcm = off(move || recorder::decode_pcm(&data, rate)).await?.map_err(failed)?;
+                Ok((json!({ "sampleRate": rate }), Some(pcm)))
+            }
+            "audio.pcm" => {
+                let rate = rate_param(&params)?;
+                let id = params["meetingId"].as_str().unwrap_or_default().to_string();
+                let dir = self.data_dir().to_path_buf();
+                let pcm = off(move || {
+                    let paths = recordings::track_paths(&dir, &id, "")?;
+                    if paths.is_empty() {
+                        return Err(format!("Meeting {id} has no recording."));
+                    }
+                    let mut data = Vec::new();
+                    for p in paths {
+                        data.extend(std::fs::read(&p).map_err(|e| format!("Could not read {}: {e}", p.display()))?);
+                    }
+                    if !data.starts_with(b"OggS") {
+                        return Err("Only Ogg Opus recordings can be decoded by the core yet.".into());
+                    }
+                    recorder::decode_pcm(&data, rate)
+                })
+                .await?
+                .map_err(failed)?;
+                Ok((json!({ "sampleRate": rate }), Some(pcm)))
+            }
+            _ => Err(RpcError::new(ltc_protocol::codes::METHOD_NOT_FOUND, format!("Unknown method: {method}"))),
+        }
+    }
+
+    async fn start_recording(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        let mode = params["mode"].as_str().unwrap_or_default().to_string();
+        if !matches!(mode.as_str(), "speaker" | "device" | "dual") {
+            return Err(RpcError::new(ltc_protocol::codes::INVALID_PARAMS, format!("Unknown recording mode: {mode} (speaker | device | dual)")));
+        }
+        let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let now = now_ms();
+        let id = new_id();
+        let request = recorder::StartRequest {
+            meeting_id: id.clone(),
+            mode: mode.clone(),
+            microphone: text("microphone"),
+            output: text("output"),
+            mirror_path: text("mirrorPath").map(Into::into),
+            live: params.get("live").and_then(Value::as_bool).unwrap_or(false),
+            started_at: now,
+        };
+        let root = recordings::root(self.data_dir());
+        let reply = off(move || recorder::start(&root, request)).await?.map_err(failed)?;
+
+        let mut meeting = json!({
+            "id": id,
+            "title": text("title").unwrap_or_else(|| default_title(now)),
+            "mode": mode,
+            "createdAt": now,
+            "startedAt": now,
+            "durationMs": 0,
+            "audioPath": format!("meetings/{id}"),
+            "mimeType": reply.mime_type,
+            "transcriptionStatus": "not_started",
+        });
+        if let Some(agenda) = params.get("agenda").filter(|a| a.is_object()) {
+            meeting["agenda"] = agenda.clone();
+        }
+        let dir = self.data_dir().to_path_buf();
+        let record = meeting.clone();
+        if let Err(e) = off(move || db::put(&mut db::open(&dir)?, "meetings", &record)).await?.map_err(failed) {
+            // No record, no recording: never leave audio nobody can find.
+            let _ = off(recorder::stop).await;
+            let dir = self.data_dir().to_path_buf();
+            let mid = id.clone();
+            let _ = off(move || recordings::delete(&dir, &mid)).await;
+            return Err(e);
+        }
+        self.emit("meeting.changed", json!({ "id": id, "change": "created" }));
+        self.emit("recording.state", json!({ "meetingId": id, "state": "recording" }));
+        self.watch_recording(id.clone());
+        Ok(json!({ "meetingId": id, "mimeType": reply.mime_type, "inputs": reply.inputs }))
+    }
+
+    /// Publish levels while `id` records; report state changes (e.g. a device lost).
+    fn watch_recording(self: &Arc<Self>, id: String) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            let mut last = String::from("recording");
+            loop {
+                tokio::time::sleep(LEVELS_EVERY).await;
+                let status = recorder::status(false);
+                if status.meeting_id.as_deref() != Some(id.as_str()) {
+                    break;
+                }
+                // Pause/resume are announced by their calls; errors come from here.
+                if status.state != last && (status.state == "error" || last == "error") {
+                    core.emit(
+                        "recording.state",
+                        json!({ "meetingId": id, "state": status.state, "error": status.error, "errorKind": status.error_kind }),
+                    );
+                }
+                last = status.state.clone();
+                core.emit(
+                    "recording.levels",
+                    json!({
+                        "meetingId": id, "state": status.state, "elapsedMs": status.elapsed_ms, "levels": status.levels,
+                        "chunks": status.chunks, "unsavedChunks": status.unsaved_chunks,
+                    }),
+                );
+            }
+        });
+    }
+
+    async fn stop_recording(self: &Arc<Self>) -> Result<Value, RpcError> {
+        let Some(id) = recorder::status(false).meeting_id else {
+            return Err(failed("No recording is running."));
+        };
+        let reply = off(recorder::stop).await?.map_err(failed)?;
+        let mut patch = Map::new();
+        patch.insert("endedAt".into(), json!(now_ms()));
+        patch.insert("durationMs".into(), json!(reply.duration_ms));
+        patch.insert("chunkCount".into(), json!(reply.chunk_count));
+        patch.insert("nativeDiagnostics".into(), json!(reply.diagnostics));
+        if reply.unsaved_chunks > 0 {
+            patch.insert("unsavedChunks".into(), json!(reply.unsaved_chunks));
+        }
+        let dir = self.data_dir().to_path_buf();
+        let mid = id.clone();
+        off(move || db::patch(&mut db::open(&dir)?, "meetings", &mid, patch)).await?.map_err(failed)?;
+        self.emit("recording.state", json!({ "meetingId": id, "state": "stopped" }));
+        self.emit("meeting.changed", json!({ "id": id, "change": "updated" }));
+        Ok(json!({
+            "meetingId": id, "durationMs": reply.duration_ms, "chunkCount": reply.chunk_count,
+            "unsavedChunks": reply.unsaved_chunks, "mirrorOk": reply.mirror_ok, "diagnostics": reply.diagnostics,
+        }))
+    }
+
+    /// Stop and save a running recording (the core is shutting down).
+    pub async fn finish_recording(self: &Arc<Self>) {
+        if recorder::is_recording() {
+            let _ = self.stop_recording().await;
+        }
+        let _ = off(recorder::monitor::stop).await;
+    }
+}
+
+/// Meetings a crash left recording (no `endedAt`): mark them unfinished with
+/// the duration their chunks hold. Run before any recording starts.
+pub fn recover_unfinished(data_dir: &std::path::Path) -> Result<Vec<String>, String> {
+    let mut conn = db::open(data_dir)?;
+    let mut recovered = Vec::new();
+    for m in db::get_all(&conn, "meetings")? {
+        if m.get("endedAt").is_some_and(|v| !v.is_null()) || m.get("unfinished").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(id) = m.get("id").and_then(Value::as_str).map(String::from) else { continue };
+        let chunks: usize = recordings::list(data_dir, &id).map(|t| t.iter().map(|t| t.chunks.len()).max().unwrap_or(0)).unwrap_or(0);
+        let mut patch = Map::new();
+        patch.insert("unfinished".into(), json!(true));
+        patch.insert("durationMs".into(), json!(chunks as u64 * CHUNK_MS));
+        patch.insert("durationEstimated".into(), json!(true));
+        db::patch(&mut conn, "meetings", &id, patch)?;
+        recovered.push(id);
+    }
+    Ok(recovered)
+}
+
+fn rate_param(params: &Value) -> Result<u32, RpcError> {
+    let rate = params.get("rate").and_then(Value::as_u64).unwrap_or(16_000) as u32;
+    if ![8_000, 12_000, 16_000, 24_000, 48_000].contains(&rate) {
+        return Err(RpcError::new(ltc_protocol::codes::INVALID_PARAMS, format!("Unsupported sample rate: {rate}")));
+    }
+    Ok(rate)
+}
+
+/// Device and disk work off the async runtime.
+async fn off<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, RpcError> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| failed(format!("Background task failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_uuid_v4() {
+        let id = new_id();
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4");
+        assert!(recordings::valid_segment(&id));
+        assert_ne!(id, new_id());
+    }
+
+    #[test]
+    fn a_crash_leaves_an_unfinished_meeting_with_its_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = db::open(dir.path()).unwrap();
+        db::put(&mut conn, "meetings", &json!({ "id": "m1", "title": "a", "createdAt": 1 })).unwrap();
+        db::put(&mut conn, "meetings", &json!({ "id": "m2", "title": "b", "createdAt": 2, "endedAt": 3, "durationMs": 7 })).unwrap();
+        let chunks = recordings::root(dir.path()).join("m1");
+        std::fs::create_dir_all(&chunks).unwrap();
+        for name in ["000000.ogg", "000001.ogg", "000002.ogg"] {
+            std::fs::write(chunks.join(name), b"OggS").unwrap();
+        }
+        assert_eq!(recover_unfinished(dir.path()).unwrap(), vec!["m1".to_string()]);
+        let m1 = db::get(&conn, "meetings", "m1").unwrap();
+        assert_eq!(m1["unfinished"], true);
+        assert_eq!(m1["durationMs"], 15_000);
+        assert_eq!(m1["durationEstimated"], true);
+        assert_eq!(db::get(&conn, "meetings", "m2").unwrap()["durationMs"], 7, "finished meetings are untouched");
+        assert!(recover_unfinished(dir.path()).unwrap().is_empty(), "only once");
+    }
+}

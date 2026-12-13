@@ -69,6 +69,8 @@ impl Core {
         });
         // One local user: the data folder is the user folder, no quota, admin.
         let ctx = UserCtx { user_id: "local".into(), user_dir: config.data_dir, is_admin: true, quota_bytes: 0 };
+        // Recordings a crash interrupted: unfinished, with what their chunks hold.
+        crate::recording::recover_unfinished(&ctx.user_dir)?;
         let (events, _) = broadcast::channel(1024);
         Ok(Arc::new(Self { engine, ctx, events, started: Instant::now(), busy: AtomicUsize::new(0) }))
     }
@@ -91,7 +93,7 @@ impl Core {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::SeqCst) > 0
+        self.busy.load(Ordering::SeqCst) > 0 || crate::recorder::is_recording()
     }
 
     /// Run one API method.
@@ -293,6 +295,8 @@ impl Core {
                 }
             }
 
+            m if m.starts_with("recording.") || m.starts_with("audio.") => self.recording(m, params, binary).await,
+
             "asr.transcribe" => {
                 self.emit("job.progress", json!({ "job": "transcription", "stage": "transcribing" }));
                 let out = self.engine_call("native_asr_transcribe", params).await;
@@ -425,7 +429,8 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe",
         ];
         for m in ltc_protocol::METHODS {
-            assert!(handled_here.contains(&m.name) || engine_command(m.name).is_some(), "{} has no handler", m.name);
+            let in_recording = m.name.starts_with("recording.") || m.name.starts_with("audio.");
+            assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }
 }
