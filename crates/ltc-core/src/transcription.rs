@@ -323,7 +323,7 @@ mod tests {
         std::fs::write(data.join("models/ggml-base.en.bin"), b"model").unwrap();
         let core = Core::open(crate::core::CoreConfig { data_dir: data.clone(), models_dir: None, whisper_cli: Some(cli), diarize_dir: None }).unwrap();
 
-        db::put(&mut db::open(&data).unwrap(), "meetings", &json!({ "id": "m1", "title": "t", "createdAt": 1, "startedAt": 1, "endedAt": 2, "transcriptionStatus": "not_started" })).unwrap();
+        db::put(&mut db::open(&data).unwrap(), "meetings", &json!({ "id": "m1", "title": "t", "createdAt": 1, "startedAt": 1, "endedAt": 2, "transcriptionStatus": "failed", "transcriptionError": "old" })).unwrap();
         // 7 s of a modulated tone at 48 kHz.
         let pcm: Vec<f32> = (0..48_000 * 7).map(|i| 0.4 * (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin()).collect();
         assert_eq!(recorder::write_chunks(&recordings::root(&data).join("m1"), &pcm).unwrap(), 2);
@@ -336,6 +336,7 @@ mod tests {
         assert_eq!(got["meeting"]["transcriptSource"]["kind"], "file");
         assert_eq!(got["segments"][0]["text"], "hello");
         assert_eq!(got["segments"][0]["id"], "m1-seg-0");
+        assert!(got["meeting"].get("transcriptionError").is_none(), "a success clears the last failure");
         let mut stages = Vec::new();
         while let Ok(e) = events.try_recv() {
             if e["type"] == "job.progress" {

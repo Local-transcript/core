@@ -237,6 +237,7 @@ pub fn put_if_unchanged(
 
 /// If the meeting exists: replace its segments, then store
 /// `{...meeting, ...patch, transcriptionStatus: "completed"}` — all or nothing.
+/// A `null` in the patch removes that field (JSON merge-patch).
 pub fn commit_transcript(
     conn: &mut Connection,
     meeting_id: &str,
@@ -255,7 +256,11 @@ pub fn commit_transcript(
     };
     if let Value::Object(patch) = patch {
         for (k, v) in patch {
-            meeting.insert(k.clone(), v.clone());
+            if v.is_null() {
+                meeting.remove(k);
+            } else {
+                meeting.insert(k.clone(), v.clone());
+            }
         }
     }
     meeting.insert("transcriptionStatus".into(), Value::String("completed".into()));

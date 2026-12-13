@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 mod api;
 mod autostart;
 mod output;
+mod record;
 mod service;
 mod skill;
 
@@ -68,6 +69,25 @@ enum Cmd {
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
+    /// Record a meeting: `ltc record start --mode dual`, then Ctrl+C (or `ltc record stop`).
+    Record {
+        #[command(subcommand)]
+        command: record::RecordCmd,
+    },
+    /// Transcribe a meeting in the core; in a terminal, follow the progress.
+    Transcribe {
+        id: String,
+        #[arg(long)]
+        model: Option<String>,
+        /// auto | en | …
+        #[arg(long)]
+        language: Option<String>,
+        /// Return at once; the core keeps transcribing.
+        #[arg(long, short)]
+        detach: bool,
+    },
+    /// Microphones and outputs the recorder can use.
+    Devices,
     /// Transcription models.
     Models {
         #[command(subcommand)]
@@ -289,6 +309,23 @@ async fn run_with(client: &Client, command: Cmd, json_out: bool) -> Result<(), C
                     use std::io::Write;
                     std::io::stdout().write_all(&bytes).map_err(|e| CliError::Failed(e.to_string()))?;
                 }
+            }
+        }
+        Cmd::Record { command } => record::record(client, command, json_out).await?,
+        Cmd::Transcribe { id, model, language, detach } => record::transcribe(client, id, model, language, detach, json_out).await?,
+        Cmd::Devices => {
+            let v = client.call("recording.devices", json!({})).await?;
+            if json_out {
+                output::print_json(&v);
+            } else {
+                for (title, key) in [("Microphones", "inputs"), ("Outputs", "outputs")] {
+                    println!("{title}:");
+                    for d in v[key].as_array().into_iter().flatten() {
+                        let star = if d["isDefault"] == true { "*" } else { " " };
+                        println!(" {star} {}  ({})", d["name"].as_str().unwrap_or_default(), d["id"].as_str().unwrap_or_default());
+                    }
+                }
+                println!("System sound: {}", if v["systemAudio"] == true { "available" } else { "not available" });
             }
         }
         Cmd::Models { command } => match command {

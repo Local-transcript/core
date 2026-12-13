@@ -2,8 +2,9 @@
 pub const MANUAL: &str = r#"# local-transcript-core (`ltc`)
 
 local-transcript-core is the background service that does all the work of
-Local Transcript: it stores meetings, recordings and settings, runs
-transcription (whisper.cpp), speaker detection and calendar requests. It runs
+Local Transcript: it records (microphone, system sound or both), stores
+meetings, recordings and settings, runs transcription (whisper.cpp or
+voxtype), speaker detection and calendar requests. It runs
 without any window. The desktop app, `ltc` and scripts are all clients of the
 same API: anything the app can do, you can do here.
 
@@ -11,6 +12,17 @@ same API: anything the app can do, you can do here.
 - `ltc status` (exit 3 = no core). Any other command starts it when needed
   (`--no-start` to refuse). `ltc service install` makes it start at login.
 - `ltc stop` stops it (refused while transcribing/downloading; `--force`).
+
+## Record and transcribe
+- `ltc devices`: microphones and outputs (ids for `--mic` / `--output`).
+- `ltc record start [--mode speaker|device|dual] [--title T] [--mic ID] [--output ID]`:
+  in a terminal it shows a level meter; Ctrl+C stops and saves. `--detach` returns
+  the meeting id at once and the core keeps recording; then
+  `ltc record pause|resume|status|stop`. One recording at a time.
+- `ltc transcribe <id> [--model NAME] [--language auto|en|…]`: follows progress,
+  Ctrl+C cancels; `--json` waits and prints `{meetingId, segments}`; `--detach`
+  returns at once (`ltc events --type job.` to follow). Runs are queued.
+- Default model/language: settings `transcription.model` / `transcription.language`.
 
 ## Everyday commands
 - `ltc ls [--limit N] [--query TEXT]`: meetings, newest first.

@@ -42,15 +42,38 @@ handlers), reduced to one local user (`UserCtx` "local", no quota). Internal
 command names (`native_*`, `server_db_*`) are kept inside `dispatch` and mapped to the
 namespaced API in `core.rs`.
 
+From the desktop app (`local-transcript@af59ac3`): `recorder/` (cpal + libopus,
+Ogg chunk files, timeline mixing — see that repo's AGENTS.md "Native recording"),
+`models.rs` (voxtype + whisper-cli discovery, GPU status, every model folder), and
+`pipeline.rs`, a line-for-line port of `highpassInPlace`, `preprocess.ts`, `vad.ts`,
+`chunking.ts` and `planWindows`. **Pipeline changes must keep parity with the
+measured TS pipeline** until it is retired: `pipeline::parity_dump` (ignored test,
+`LT_PARITY_IN` raw f32le 16 kHz → `LT_PARITY_OUT` JSON) produces the plan to diff
+against the TS output; do not raise the 24 s chunk budget (measured WER loss).
+
+## Recording and transcription
+- `recording.rs`: `recording.start` creates the meeting record (UUID, `Meeting
+  <date time>` title) before audio flows; `recording.stop` writes `endedAt`,
+  `durationMs`, `chunkCount`, `nativeDiagnostics`, `unsavedChunks`. A running
+  recording is saved when the core stops; at startup meetings without `endedAt`
+  become `unfinished` with the duration their 5 s chunks hold.
+- `transcription.rs`: one run at a time (`queued` stage), progress on
+  `job.progress`, atomic `commitTranscript` (no-op on a deleted meeting), cancel
+  restores `completed`/`not_started`, failures keep `transcriptionError`, runs a
+  crash interrupted are repaired at startup. Text-only backends (voxtype) get
+  speech chunks; whisper-cli gets 10-minute windows with its own timestamps.
+- Only Ogg Opus recordings decode in the core yet; legacy WebM/MP4 (webview
+  recorder) need the demuxer that comes with the migration import.
+
 ## Next milestones (plan: core/UI split)
 1. ✅ Skeleton: protocol, `ltcd`, `ltc`, service install, schema.
-2. Recording (move `local-transcript/src-tauri/src/recorder` with cpal + opus;
-   `recording.*` methods and `recording.state|levels` events), the Rust port of
-   `preprocess`/`vad`/`chunking`/`transcription-service` (parity checked with
-   `bench:native`), `transcription.start|cancel` on a meeting id, and the
-   migration import from the desktop app.
-2b. CLI mode: `ltc record start|pause|resume|stop` (attached with level meter),
-   `ltc transcribe <id> --wait`, core-only packages, then `ltc tui` (ratatui).
+2. ✅ Recording (`recording.*`, `audio.*`), pipeline port (bit-exact plans),
+   `transcription.start|cancel`, voxtype. Still open: the migration import from
+   the desktop app (IndexedDB/OPFS + native store) with WebM/MP4 decoding, and
+   the `ui` repo.
+2b. CLI mode: ✅ `ltc record start|pause|resume|stop|status` (attached level meter,
+   Ctrl+C saves), ✅ `ltc transcribe <id>` (progress, Ctrl+C cancels), ✅ `ltc devices`;
+   open: core-only packages, then `ltc tui` (ratatui).
 3. Summaries (LLM presets, claude/opencode), GitLab, calendar builders + ICS,
    export/disk mirror, live, auto-transcribe, retention, network log, `agent.*`
    (the UI chat's agent runs here).
