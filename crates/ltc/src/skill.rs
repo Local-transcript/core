@@ -1,0 +1,44 @@
+//! `ltc --skill`: the manual for agents and scripts (herdr's `hc --skill`).
+pub const MANUAL: &str = r#"# local-transcript-core (`ltc`)
+
+local-transcript-core is the background service that does all the work of
+Local Transcript: it stores meetings, recordings and settings, runs
+transcription (whisper.cpp), speaker detection and calendar requests. It runs
+without any window. The desktop app, `ltc` and scripts are all clients of the
+same API: anything the app can do, you can do here.
+
+## Is it running?
+- `ltc status` (exit 3 = no core). Any other command starts it when needed
+  (`--no-start` to refuse). `ltc service install` makes it start at login.
+- `ltc stop` stops it (refused while transcribing/downloading; `--force`).
+
+## Everyday commands
+- `ltc ls [--limit N] [--query TEXT]`: meetings, newest first.
+- `ltc show <id>`: one meeting with its transcript.
+- `ltc search <words>`: full-text search over transcripts.
+- `ltc rename <id> <title>`, `ltc rm <id> --yes` (deletes audio too).
+- `ltc export <id> --format txt|md|json|audio [-o FILE]`.
+- `ltc models ls|status|download <name>` (recommended: large-v3-turbo-q5_0).
+- `ltc settings get [key]`, `ltc settings set <key> <json>`.
+- `ltc events [--type meeting.]`: follow changes live (one JSON per line when piped).
+
+## Output
+JSON when piped or with `--json`; tables otherwise. Exit codes: 0 ok,
+1 the operation failed (message on stderr), 2 usage error, 3 no core.
+
+## The whole API
+- `ltc api` lists every method with its parameters; `ltc api <method> --param value`
+  calls one (values are JSON when they parse). `ltc schema` prints the API as JSON.
+- `ltc call <method> '<json params>' [--in FILE] [--out FILE]` for scripts, with
+  binary parts (audio) read from / written to files.
+- Wire protocol (for client builders): JSON-RPC 2.0 objects, one per line, on
+  a local socket (`ltc status --json` → see `socket` in `ltc schema`). A message
+  with `"binary": N` is followed by N raw bytes. `events.subscribe` turns a
+  connection into an event stream.
+
+## Rules
+- Recording is authoritative; transcripts are derived. Never delete a meeting
+  to "fix" a transcript: re-transcribe it.
+- Nothing goes online unless the user configured it (calendar, models download).
+- Prefer `--json` and `jq` over parsing tables.
+"#;

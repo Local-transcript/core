@@ -1,0 +1,78 @@
+# local-transcript-core
+
+The engine of **Local Transcript**: a per-user background service that records,
+stores and transcribes meetings on this computer. It runs with no window open.
+The desktop app, the `ltc` command line and your scripts are all clients of the
+same API.
+
+```
+ltcd   the service (local socket, no network port)
+ltc    the command line: ltc ls · ltc show <id> · ltc search … · ltc api …
+```
+
+## Install (from source)
+
+```sh
+cargo build --release
+cp target/release/{ltcd,ltc} ~/.local/bin/
+ltc service install      # start at login (systemd --user / launchd / logon task)
+ltc status
+```
+
+Without the service, any `ltc` command starts `ltcd` in the background.
+
+## Use
+
+```sh
+ltc ls                              # meetings, newest first
+ltc show <id>                       # one meeting + transcript
+ltc search "release date"           # full-text search
+ltc export <id> --format md -o notes.md
+ltc models download large-v3-turbo-q5_0
+ltc events                          # follow changes live
+ltc api                             # every API method
+ltc api meetings.rename --id <id> --title "Weekly sync"
+ltc --skill                         # the manual for agents and scripts
+```
+
+Output is JSON when piped (or with `--json`). Exit codes: 0 ok, 1 failed,
+2 usage, 3 no core running.
+
+## API
+
+JSON-RPC 2.0 messages, one per line, over a local socket only this user can
+open:
+- Linux: `$XDG_RUNTIME_DIR/local-transcript/core.sock`
+- macOS: `~/Library/Application Support/Local Transcribe/core.sock`
+- Windows: the named pipe `\\.\pipe\local-transcript-core-<user>`
+
+A message with `"binary": N` is followed by N raw bytes (audio).
+`events.subscribe` turns a connection into an event stream. `ltc schema` prints
+every method, parameter and event; that table (`crates/ltc-protocol/src/catalogue.rs`)
+is the contract for every client.
+
+## Data
+
+| What | Where (Linux) |
+|---|---|
+| meetings, transcripts, settings (encrypted), recordings | `~/.local/share/local-transcript-core/` (0700) |
+| transcription models (shared with the desktop app) | `~/.local/share/local-transcribe/models/` |
+
+Override with `LTC_DATA_DIR`, `LTC_MODELS_DIR`, `LTC_SOCKET`, `WHISPER_CLI_PATH`, `LT_DIARIZE_DIR`.
+
+## Privacy
+
+Nothing leaves the computer unless you set it up: model downloads (Hugging Face)
+and the calendar server you configure. No telemetry, no accounts.
+
+## Layout
+
+| Crate | Role |
+|---|---|
+| `ltc-protocol` | framing, method/event catalogue, the socket client |
+| `ltc-core` | all the work (storage, recordings, ASR, live, speakers, calendar) |
+| `ltcd` | the service |
+| `ltc` | the CLI |
+
+Status: milestone 1 of the core/UI split. The recorder, the Rust port of the
+transcription pipeline, summaries and integrations follow (see `AGENTS.md`).

@@ -1,0 +1,19 @@
+[package]
+name = "ltc"
+description = "local-transcript-core CLI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ltc"
+path = "src/main.rs"
+
+[dependencies]
+ltc-protocol.workspace = true
+ltc-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
