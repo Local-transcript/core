@@ -89,6 +89,9 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
 - Dispatch order in `core.rs` matters: exact names go before prefix arms
   (`every_method_reaches_a_handler` checks it).
 
+- **macOS is not supported for now** (user decision, 2026-12-14): CI runs Linux and Windows
+  only. Keep `cfg(target_os = "macos")` code, but add no macOS-only work.
+
 ## Next milestones (plan: core/UI split)
 1. ✅ Skeleton: protocol, `ltcd`, `ltc`, service install, schema.
 2. ✅ Recording (`recording.*`, `audio.*`), pipeline port (bit-exact plans),

@@ -10,6 +10,9 @@ ltcd   the service (local socket, no network port)
 ltc    the command line: ltc ls · ltc show <id> · ltc search … · ltc api …
 ```
 
+Supported: Linux and Windows. **macOS is not supported for now** (no CI); its
+code paths (launchd, CoreAudio tap) are kept for later.
+
 ## Install (from source)
 
 ```sh
