@@ -300,6 +300,7 @@ impl Core {
 
             m if m.starts_with("recording.") || m.starts_with("audio.") => self.recording(m, params, binary).await,
             m if m.starts_with("transcription.") => ok(self.transcription(m, params).await?),
+            m if m.starts_with("summary.") => ok(self.summary(m, params).await?),
             "migrate.scan" | "migrate.importFiles" => {
                 let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
                 let scan = method == "migrate.scan";
@@ -442,7 +443,7 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe", "migrate.scan", "migrate.importFiles",
         ];
         for m in ltc_protocol::METHODS {
-            let in_recording = ["recording.", "audio.", "transcription."].iter().any(|p| m.name.starts_with(p));
+            let in_recording = ["recording.", "audio.", "transcription.", "summary."].iter().any(|p| m.name.starts_with(p));
             assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }

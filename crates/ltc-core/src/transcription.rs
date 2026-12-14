@@ -77,7 +77,7 @@ impl Core {
         }
     }
 
-    async fn settings_map(&self) -> Value {
+    pub(crate) async fn settings_map(&self) -> Value {
         let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
         tokio::task::spawn_blocking(move || Value::Object(crate::settings::load(&dir, &key))).await.unwrap_or(Value::Null)
     }

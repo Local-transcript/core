@@ -23,6 +23,11 @@ same API: anything the app can do, you can do here.
   Ctrl+C cancels; `--json` waits and prints `{meetingId, segments}`; `--detach`
   returns at once (`ltc events --type job.` to follow). Runs are queued.
 - Default model/language: settings `transcription.model` / `transcription.language`.
+- `ltc summarize <id>`: TL;DR, key points, action items with the AI assistant in
+  setting `llm-config` (`{preset: ollama|openai|openwebui|anthropic|custom|opencode|claude,
+  baseUrl, completionsPath, apiKey, model, extract?, language?, instructions?}`). It sends
+  the transcript to that endpoint (local Ollama stays on the machine); every request is
+  logged in setting `network-log` and as a `network.request` event. Ask before sending.
 
 ## Everyday commands
 - `ltc ls [--limit N] [--query TEXT]`: meetings, newest first.

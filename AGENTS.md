@@ -71,16 +71,22 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
   transcripts live in its WebKit IndexedDB, which only a webview can read: the UI
   pushes them with `db.put` / `db.commitTranscript` / `recordings.writeChunk`.
 
+- `summary/`: `summary.run|test|agents`. OpenAI-compatible HTTP presets
+  (reqwest) and the user's own `opencode run` / `claude -p` CLIs (ported from the
+  desktop shell); prompt + reply parsing match the UI's `llm.ts`. Saves
+  `Meeting.summary`. `netlog.rs` appends every outbound request to setting
+  `network-log` (JSON text, the UI's format) and emits `network.request`;
+  `privacy.rs` pins every source file that can open a connection.
+
 ## Next milestones (plan: core/UI split)
 1. ✅ Skeleton: protocol, `ltcd`, `ltc`, service install, schema.
 2. ✅ Recording (`recording.*`, `audio.*`), pipeline port (bit-exact plans),
    `transcription.start|cancel`, voxtype, `migrate.*` (files), WebM/MP4/AAC
-   decoding. Still open: the `ui` repo, whose first screen pushes the old
-   IndexedDB/OPFS data into the core.
+   decoding. ✅ The `ui` repo (Local-transcript/ui) imports the old webview data.
 2b. CLI mode: ✅ `ltc record start|pause|resume|stop|status` (attached level meter,
    Ctrl+C saves), ✅ `ltc transcribe <id>` (progress, Ctrl+C cancels), ✅ `ltc devices`;
    open: core-only packages, then `ltc tui` (ratatui).
-3. Summaries (LLM presets, claude/opencode), GitLab, calendar builders + ICS,
+3. ✅ Summaries (LLM presets, claude/opencode, `ltc summarize`), ✅ network log. Open: GitLab, calendar builders + ICS,
    export/disk mirror, live, auto-transcribe, retention, network log, `agent.*`
    (the UI chat's agent runs here).
 

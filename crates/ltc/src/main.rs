@@ -86,6 +86,9 @@ enum Cmd {
         #[arg(long, short)]
         detach: bool,
     },
+    /// Summarize a transcribed meeting with the AI assistant from settings `llm-config`
+    /// (sends the transcript to that endpoint unless it is local).
+    Summarize { id: String },
     /// Microphones and outputs the recorder can use.
     Devices,
     /// Transcription models.
@@ -313,6 +316,23 @@ async fn run_with(client: &Client, command: Cmd, json_out: bool) -> Result<(), C
         }
         Cmd::Record { command } => record::record(client, command, json_out).await?,
         Cmd::Transcribe { id, model, language, detach } => record::transcribe(client, id, model, language, detach, json_out).await?,
+        Cmd::Summarize { id } => {
+            let v = client.call("summary.run", json!({ "meetingId": id })).await?;
+            if json_out {
+                output::print_json(&v);
+            } else {
+                println!("{}", v["text"].as_str().unwrap_or_default());
+                for (title, key) in [("Key points", "keyPoints"), ("Decisions", "decisions"), ("Action items", "actionItems"), ("Open questions", "openQuestions")] {
+                    let items: Vec<&str> = v[key].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+                    if !items.is_empty() {
+                        println!("\n{title}:");
+                        for i in items {
+                            println!("  - {i}");
+                        }
+                    }
+                }
+            }
+        }
         Cmd::Devices => {
             let v = client.call("recording.devices", json!({})).await?;
             if json_out {

@@ -116,6 +116,15 @@ pub static METHODS: &[Method] = &[
         "{meetingId, started} | {meetingId, segments} with wait",
     ),
     m("transcription.cancel", "Cancel a meeting's transcription; the previous status comes back.", &[p("meetingId", "string", "meeting id")], "null"),
+    // --- summaries ----------------------------------------------------------
+    m(
+        "summary.run",
+        "Summarize a transcribed meeting with the AI assistant from settings `llm-config` (sends the transcript to that endpoint; logged as `network.request`). Saves it as the meeting's summary.",
+        &[p("meetingId", "string", "meeting id"), o("config", "object", "use this LlmConfig instead of the saved one")],
+        "{text, keyPoints, actionItems, decisions?, openQuestions?, model, createdAt, sessionId?}",
+    ),
+    m("summary.test", "Check the AI assistant connection with a one-word prompt.", &[o("config", "object", "LlmConfig to test (default: the saved one)")], "{models}"),
+    m("summary.agents", "Whether the OpenCode and Claude Code CLIs are installed (versions, models).", &[], "{opencode, claude}"),
     // --- migration from the desktop app -------------------------------------
     m("migrate.scan", "What the desktop app (io.localtranscribe.app) left that the core can import: native recordings, settings.", &[], "{found, dataDir, configDir, recordings, settingsKeys, importedAt}"),
     m(
@@ -146,6 +155,7 @@ pub static METHODS: &[Method] = &[
 
 /// Events a subscriber can receive. Each has `type` plus the fields listed.
 pub static EVENTS: &[(&str, &str)] = &[
+    ("network.request", "{at, host, why, sent}: the core went online for something the user asked (also kept in setting `network-log`)"),
     ("core.started", "{version}: sent first on every subscription"),
     ("core.stopping", "{}: the core is shutting down"),
     ("meeting.changed", "{id, change: created|updated|deleted|transcript}"),
@@ -153,7 +163,7 @@ pub static EVENTS: &[(&str, &str)] = &[
     ("model.download", "{name, received, total, done}"),
     ("recording.state", "{meetingId, state: recording|paused|error|stopped, error?, errorKind?}"),
     ("recording.levels", "{meetingId, state, elapsedMs, levels (dBFS per input), chunks, unsavedChunks}: 4 times a second while recording"),
-    ("job.progress", "{job: transcription|diarize|live, meetingId?, stage: queued|loading-model|decoding-audio|transcribing|saving|done|failed|cancelled, percent?, error?}"),
+    ("job.progress", "{job: transcription|diarize|live|summary, meetingId?, stage: queued|loading-model|decoding-audio|transcribing|saving|done|failed|cancelled, percent?, error?}"),
 ];
 
 pub fn method(name: &str) -> Option<&'static Method> {
