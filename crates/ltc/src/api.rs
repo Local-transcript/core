@@ -43,6 +43,83 @@ pub fn loose_json(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
 }
 
+/// `meeting-id` → `meetingId`, `issue-states` → `issueStates` (camelCase passes through).
+pub fn camel(word: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for c in word.chars() {
+        if c == '-' || c == '_' {
+            upper = true;
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// What `ltc <namespace> [method] …` means.
+#[derive(Debug, PartialEq)]
+pub enum Generated {
+    /// `ltc gitlab`: the namespace's methods.
+    List(String),
+    /// `ltc gitlab upload --meeting-id m1 …`: call this method with these args.
+    Call(String, Vec<String>),
+}
+
+/// CLI words for a namespace (`record` is the typed group for `recording.*`).
+pub fn namespace(word: &str) -> String {
+    match word {
+        "record" => "recording".into(),
+        w => camel(w),
+    }
+}
+
+/// Every API method is also `ltc <namespace> <method>`: resolve the words.
+pub fn generated(words: &[String]) -> Result<Generated, CliError> {
+    let ns = namespace(words.first().map(String::as_str).unwrap_or_default());
+    if !ltc_protocol::METHODS.iter().any(|m| m.name.split('.').next() == Some(ns.as_str())) {
+        return Err(CliError::Usage(format!("Unknown command {}. `ltc --help` lists commands, `ltc api` every method.", words.first().map(String::as_str).unwrap_or_default())));
+    }
+    let Some(method) = words.get(1).filter(|w| !w.starts_with('-')) else {
+        return Ok(Generated::List(ns));
+    };
+    let name = format!("{ns}.{}", camel(method));
+    if ltc_protocol::method(&name).is_none() {
+        return Err(CliError::Usage(format!("{ns} has no method {method}. `ltc {} ` lists them.", words[0])));
+    }
+    Ok(Generated::Call(name, words[2..].to_vec()))
+}
+
+/// `ltc gitlab` with no method: its methods, CLI-style.
+pub fn print_namespace(ns: &str) {
+    let word = if ns == "recording" { "record" } else { ns };
+    for m in ltc_protocol::METHODS.iter().filter(|m| m.name.split('.').next() == Some(ns)) {
+        let method = m.name.split_once('.').map(|(_, n)| n).unwrap_or_default();
+        let params: Vec<String> = m.params.iter().map(|p| if p.required { format!("--{} <{}>", kebab(p.name), p.ty) } else { format!("[--{} <{}>]", kebab(p.name), p.ty) }).collect();
+        println!("ltc {word} {:<16} {}", kebab(method), m.summary);
+        if !params.is_empty() {
+            println!("    {}", params.join(" "));
+        }
+    }
+}
+
+/// `meetingId` → `meeting-id`.
+pub fn kebab(word: &str) -> String {
+    let mut out = String::new();
+    for c in word.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('-');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// `--name value` pairs → params, checked against the method's catalogue entry.
 pub fn params_from_args(method: &str, args: &[String]) -> Result<Value, CliError> {
     let spec = ltc_protocol::method(method)
@@ -57,6 +134,8 @@ pub fn params_from_args(method: &str, args: &[String]) -> Result<Value, CliError
             Some((n, v)) => (n, Some(v.to_string())),
             None => (name, None),
         };
+        let name = camel(name);
+        let name = name.as_str();
         let param = spec
             .params
             .iter()
@@ -111,6 +190,23 @@ mod tests {
                 assert!(params.get(p.name).is_some(), "{} lost --{}", m.name, p.name);
             }
         }
+    }
+
+    /// Every API method is `ltc <namespace> <method>`, in kebab-case too.
+    #[test]
+    fn every_method_is_a_generated_command() {
+        for m in ltc_protocol::METHODS {
+            let (ns, method) = m.name.split_once('.').unwrap();
+            let word = if ns == "recording" { "record".to_string() } else { kebab(ns) };
+            for name in [method.to_string(), kebab(method)] {
+                assert_eq!(generated(&[word.clone(), name.clone()]).unwrap(), Generated::Call(m.name.to_string(), vec![]), "{word} {name}");
+            }
+        }
+        assert_eq!(generated(&["gitlab".into()]).unwrap(), Generated::List("gitlab".into()));
+        assert!(generated(&["nope".into(), "x".into()]).is_err());
+        assert!(generated(&["gitlab".into(), "nope".into()]).is_err());
+        let p = params_from_args("gitlab.upload", &["--meeting-id".into(), "m1".into(), "--what".into(), "summary".into()]).unwrap();
+        assert_eq!(p, json!({ "meetingId": "m1", "what": "summary" }));
     }
 
     #[test]

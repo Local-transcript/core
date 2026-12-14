@@ -16,7 +16,14 @@ mod service;
 mod skill;
 
 #[derive(Parser)]
-#[command(name = "ltc", version, about = "local-transcript-core: record, transcribe and manage meetings from the terminal")]
+#[command(
+    name = "ltc",
+    version,
+    about = "local-transcript-core: record, transcribe and manage meetings from the terminal",
+    after_help = "Every API method is also a command: `ltc <namespace> <method> --param value`,\n\
+                  e.g. `ltc gitlab upload --meeting-id m1 --what summary`. `ltc gitlab` lists a\n\
+                  namespace's methods; `ltc api` lists them all."
+)]
 struct Cli {
     /// Print JSON (the default when output is piped).
     #[arg(long, global = true)]
@@ -138,6 +145,9 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// `ltc <namespace> <method> …` for every other API method.
+    #[command(external_subcommand)]
+    Generated(Vec<String>),
 }
 
 #[derive(Subcommand)]
@@ -148,6 +158,10 @@ enum ModelsCmd {
     Status,
     /// Download a model, with progress.
     Download { name: String },
+    /// Transcribe with this installed model from now on.
+    Use { name: String },
+    #[command(external_subcommand)]
+    Other(Vec<String>),
 }
 
 #[derive(Subcommand)]
@@ -156,10 +170,18 @@ enum SettingsCmd {
     Get { key: Option<String> },
     /// Set one (VALUE is JSON when it parses, text otherwise; `null` deletes).
     Set { key: String, value: String },
+    #[command(external_subcommand)]
+    Other(Vec<String>),
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // `ltc ls | head`: end quietly when the reader goes away, like other CLIs.
+    #[cfg(unix)]
+    // SAFETY: restoring the default action of one signal before any thread starts printing.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     let json_out = cli.json || !std::io::stdout().is_terminal();
     if cli.skill {
@@ -235,6 +257,13 @@ async fn run(command: Cmd, json_out: bool, start: bool) -> Result<(), CliError> 
             Ok(())
         }
         Cmd::Service { command } => service::run(command, json_out),
+        // `ltc gitlab`: list the namespace without needing the core.
+        Cmd::Generated(words) if words.get(1).is_none_or(|w| w.starts_with('-')) => {
+            if let api::Generated::List(ns) = api::generated(&words)? {
+                api::print_namespace(&ns);
+            }
+            Ok(())
+        }
         Cmd::Api { method: None, .. } => {
             if json_out {
                 output::print_json(&api::schema()["methods"]);
@@ -355,9 +384,22 @@ async fn run_with(client: &Client, command: Cmd, json_out: bool) -> Result<(), C
             }
             ModelsCmd::Status => output::print_json(&client.call("models.status", json!({})).await?),
             ModelsCmd::Download { name } => output::download(client, &name, json_out).await?,
+            ModelsCmd::Use { name } => {
+                let installed = client.call("models.list", json!({})).await?;
+                let known = installed.as_array().into_iter().flatten().any(|m| m["name"] == name.as_str() || m == name.as_str());
+                if !known {
+                    return Err(CliError::Usage(format!("{name} is not installed. `ltc models ls` lists installed models; `ltc models download {name}` gets it.")));
+                }
+                client.call("settings.set", json!({ "key": "transcription.model", "value": name })).await?;
+                if !json_out {
+                    println!("Transcribing with {name} from now on.");
+                }
+            }
+            ModelsCmd::Other(words) => generated_call(client, "models", words, json_out).await?,
         },
         Cmd::Settings { command } => match command {
             SettingsCmd::Get { key } => output::print_json(&client.call("settings.get", json!({ "key": key })).await?),
+            SettingsCmd::Other(words) => generated_call(client, "settings", words, json_out).await?,
             SettingsCmd::Set { key, value } => {
                 client.call("settings.set", json!({ "key": key, "value": api::loose_json(&value) })).await?;
             }
@@ -392,7 +434,29 @@ async fn run_with(client: &Client, command: Cmd, json_out: bool) -> Result<(), C
         Cmd::Stop { force } => {
             client.call("core.shutdown", json!({ "whenIdle": !force })).await?;
         }
+        Cmd::Generated(words) => {
+            let ns = words[0].clone();
+            generated_call(client, &ns, words[1..].to_vec(), json_out).await?
+        }
         Cmd::Status | Cmd::Schema | Cmd::Service { .. } | Cmd::Api { method: None, .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+/// `ltc <namespace> <method> --param value …` → the API method; JSON out.
+pub async fn generated_call(client: &Client, ns: &str, words: Vec<String>, _json_out: bool) -> Result<(), CliError> {
+    let mut all = vec![ns.to_string()];
+    all.extend(words);
+    match api::generated(&all)? {
+        api::Generated::List(ns) => api::print_namespace(&ns),
+        api::Generated::Call(method, args) => {
+            let params = api::params_from_args(&method, &args)?;
+            let (result, binary) = client.call_raw(&method, params, None).await?;
+            output::print_json(&result);
+            if let Some(bytes) = binary {
+                eprintln!("ltc: the reply has {} bytes of binary data; use `ltc call {method} … --out FILE` to save them", bytes.len());
+            }
+        }
     }
     Ok(())
 }

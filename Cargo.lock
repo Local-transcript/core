@@ -1120,6 +1120,7 @@ name = "ltc"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "ltc-core",
  "ltc-protocol",
  "serde",

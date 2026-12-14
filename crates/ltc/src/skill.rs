@@ -56,6 +56,9 @@ JSON when piped or with `--json`; tables otherwise. Exit codes: 0 ok,
 1 the operation failed (message on stderr), 2 usage error, 3 no core.
 
 ## The whole API
+- Every method is also `ltc <namespace> <method> --param value` (kebab-case works:
+  `ltc gitlab upload --meeting-id m1 --what summary`; `ltc gitlab` lists the namespace;
+  `ltc models use <name>` picks the transcription model).
 - `ltc api` lists every method with its parameters; `ltc api <method> --param value`
   calls one (values are JSON when they parse). `ltc schema` prints the API as JSON.
 - `ltc call <method> '<json params>' [--in FILE] [--out FILE]` for scripts, with

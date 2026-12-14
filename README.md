@@ -35,6 +35,9 @@ ltc models download large-v3-turbo-q5_0
 ltc events                          # follow changes live
 ltc api                             # every API method
 ltc api meetings.rename --id <id> --title "Weekly sync"
+ltc gitlab upload --meeting-id <id> --what summary   # every method: ltc <namespace> <method>
+ltc gitlab                          # a namespace's methods
+ltc models use large-v3-turbo
 ltc --skill                         # the manual for agents and scripts
 ```
 

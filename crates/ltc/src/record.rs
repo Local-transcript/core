@@ -30,12 +30,17 @@ pub enum RecordCmd {
         #[arg(long, short)]
         detach: bool,
     },
+    /// Pause the running recording (paused time is not recorded).
     Pause,
+    /// Resume a paused recording.
     Resume,
     /// Stop and save the running recording.
     Stop,
     /// State, time and levels of the running recording.
     Status,
+    /// Any other `recording.*` method (`ltc api` lists them).
+    #[command(external_subcommand)]
+    Other(Vec<String>),
 }
 
 /// A level bar for one input (dBFS → 0..20 cells).
@@ -93,6 +98,7 @@ pub async fn record(client: &Client, command: RecordCmd, json_out: bool) -> Resu
             }
             Ok(())
         }
+        RecordCmd::Other(words) => crate::generated_call(client, "record", words, json_out).await,
         RecordCmd::Pause => client.call("recording.pause", json!({})).await.map(|_| ()).map_err(Into::into),
         RecordCmd::Resume => client.call("recording.resume", json!({})).await.map(|_| ()).map_err(Into::into),
         RecordCmd::Stop => {
