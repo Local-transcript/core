@@ -189,6 +189,7 @@ impl Core {
             self.start_live(id.clone(), model, language);
         }
         self.emit("recording.state", json!({ "meetingId": id, "state": "recording" }));
+        self.host_recording_started().await;
         self.watch_recording(id.clone());
         Ok(json!({ "meetingId": id, "mimeType": reply.mime_type, "inputs": reply.inputs }))
     }
@@ -234,6 +235,9 @@ impl Core {
         if live_running {
             // The live text becomes the transcript once its queue drained.
             patch.insert("transcriptionStatus".into(), json!("processing"));
+        }
+        if let Some(log) = self.host_recording_stopped().await {
+            patch.insert("soundServerLog".into(), json!(log));
         }
         patch.insert("endedAt".into(), json!(now_ms()));
         patch.insert("durationMs".into(), json!(reply.duration_ms));

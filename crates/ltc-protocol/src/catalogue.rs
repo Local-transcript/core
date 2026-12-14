@@ -189,6 +189,13 @@ pub static METHODS: &[Method] = &[
     m("gitlab.members", "Project members (assignee picker).", &[o("project", "string", "project path"), o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")], "[{id, username, name}]"),
     m("gitlab.labels", "Project labels.", &[o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")], "string[]"),
     m("gitlab.issueStates", "Open/closed state of issues.", &[p("iids", "integer[]", "issue numbers"), o("project", "string", "project path"), o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")], "{iid: opened | closed}"),
+    // --- host --------------------------------------------------------------
+    m("audio.soundLogStart", "Start the sound-server log (Linux; also automatic while the core records).", &[], "AudioSnapshot | null"),
+    m("audio.soundLogPeek", "The sound-server log so far (or of the recording that just stopped).", &[], "AudioDiagLog | null"),
+    m("audio.soundLogStop", "Stop the sound-server log and return it.", &[], "AudioDiagLog | null"),
+    m("power.keepAwake", "Keep the computer awake (also automatic while recording with recording-prefs keepAwake).", &[p("on", "boolean", "on or off")], "boolean"),
+    m("storage.usage", "Bytes used by audio, models and the meeting folders, and free space.", &[], "{audioBytes, modelBytes, textBytes, freeBytes, folder, dataFolder}"),
+    m("calendar.thunderbird", "Thunderbird profiles' calendar and mail-server lines (calendar auto-detection; no passwords).", &[], "[{profile, lines}]"),
     m(
         "retention.apply",
         "Apply the keep-audio setting (30d | exported | always) now: remove audio of transcribed meetings, keep transcripts. The core also runs it at start and daily.",

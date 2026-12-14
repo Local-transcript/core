@@ -69,6 +69,8 @@ async fn run() -> Result<(), String> {
     }
     // A running recording is saved, never lost, when the core stops.
     core.finish_recording().await;
+    // Never leave `pactl subscribe` or the keep-awake helper behind.
+    core.host_shutdown();
     core.emit("core.stopping", json!({}));
     // Let subscribers receive core.stopping.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;

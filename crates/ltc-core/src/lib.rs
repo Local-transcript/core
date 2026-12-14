@@ -42,6 +42,7 @@ pub mod actions;
 pub mod gitlab;
 pub mod calendar_events;
 pub mod live_session;
+pub mod host;
 mod privacy;
 mod queue;
 mod recordings;

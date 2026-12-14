@@ -72,6 +72,7 @@ pub struct Core {
     pub(crate) last_event_at: std::sync::Mutex<u64>,
     /// Live transcription sessions by meeting (the recording's, then its drain).
     pub(crate) live_sessions: std::sync::Mutex<std::collections::HashMap<String, Arc<crate::live_session::Session>>>,
+    pub(crate) host: Arc<crate::host::HostState>,
 }
 
 /// Methods that make the core "busy" (shutdown { whenIdle } refuses).
@@ -110,6 +111,7 @@ impl Core {
             live_recordings: Default::default(),
             last_event_at: Default::default(),
             live_sessions: Default::default(),
+            host: Default::default(),
         }))
     }
 
@@ -333,6 +335,9 @@ impl Core {
                 }
             }
 
+            "audio.soundLogStart" | "audio.soundLogPeek" | "audio.soundLogStop" | "power.keepAwake" | "storage.usage" | "calendar.thunderbird" => {
+                ok(self.host_methods(method, params).await?)
+            }
             m if m.starts_with("recording.") || m.starts_with("audio.") => self.recording(m, params, binary).await,
             m if m.starts_with("transcription.") => ok(self.transcription(m, params).await?),
             m if m.starts_with("summary.") => ok(self.summary(m, params).await?),
@@ -479,6 +484,29 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + 
 mod tests {
     use super::*;
 
+    /// Dispatch order matters (a prefix arm can swallow a later exact name):
+    /// every method that is safe to call bare on an empty core reaches its handler.
+    #[tokio::test]
+    async fn every_method_reaches_a_handler() {
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(CoreConfig {
+            data_dir: root.path().join("data"),
+            models_dir: Some(root.path().join("models")),
+            whisper_cli: None,
+            diarize_dir: None,
+            mirror_dir: Some(root.path().join("folders")),
+            calendar_allowed_hosts: all_hosts(),
+        })
+        .unwrap();
+        // Side effects on the machine (sound devices, processes, downloads, shutdown).
+        let skip = ["core.shutdown", "events.subscribe", "audio.soundLogStart", "power.keepAwake", "migrate.importFiles", "recording.start", "recording.liveTake"];
+        for m in ltc_protocol::METHODS.iter().filter(|m| !skip.contains(&m.name) && m.params.iter().all(|p| !p.required) && !m.binary_in) {
+            if let Err(e) = core.call(m.name, json!({}), None).await {
+                assert!(e.code != ltc_protocol::codes::METHOD_NOT_FOUND || e.message.contains("not implemented"), "{}: {}", m.name, e.message);
+            }
+        }
+    }
+
     #[test]
     fn every_catalogue_method_is_handled() {
         let handled_here = [
@@ -487,7 +515,7 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe", "migrate.scan", "migrate.importFiles",
         ];
         for m in ltc_protocol::METHODS {
-            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab.", "calendar.", "live."].iter().any(|p| m.name.starts_with(p));
+            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab.", "calendar.", "live.", "power.", "storage."].iter().any(|p| m.name.starts_with(p));
             assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }

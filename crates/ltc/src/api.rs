@@ -48,7 +48,7 @@ pub fn params_from_args(method: &str, args: &[String]) -> Result<Value, CliError
     let spec = ltc_protocol::method(method)
         .ok_or_else(|| CliError::Usage(format!("Unknown method {method}. `ltc api` lists them.")))?;
     let mut params = Map::new();
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(flag) = it.next() {
         let name = flag
             .strip_prefix("--")
@@ -64,7 +64,15 @@ pub fn params_from_args(method: &str, args: &[String]) -> Result<Value, CliError
             .ok_or_else(|| CliError::Usage(format!("{method} has no parameter --{name}")))?;
         let raw = match inline {
             Some(v) => v,
-            None if param.ty == "boolean" => "true".to_string(),
+            // `--on`, `--on true`, `--on false` (and `--on=false`).
+            None if param.ty == "boolean" => match it.peek().map(|v| v.as_str()) {
+                Some(v @ ("true" | "false")) => {
+                    let v = v.to_string();
+                    it.next();
+                    v
+                }
+                _ => "true".to_string(),
+            },
             None => it.next().cloned().ok_or_else(|| CliError::Usage(format!("--{name} needs a value")))?,
         };
         // Strings stay strings even when they look like JSON (ids like "123").
@@ -103,6 +111,12 @@ mod tests {
                 assert!(params.get(p.name).is_some(), "{} lost --{}", m.name, p.name);
             }
         }
+    }
+
+    #[test]
+    fn booleans_take_an_optional_value() {
+        assert_eq!(params_from_args("power.keepAwake", &["--on".into(), "false".into()]).unwrap()["on"], false);
+        assert_eq!(params_from_args("power.keepAwake", &["--on".into()]).unwrap()["on"], true);
     }
 
     #[test]

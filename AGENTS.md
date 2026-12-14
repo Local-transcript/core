@@ -86,6 +86,9 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
   real Documents folder:** test cores pass `mirror_dir`, the daemon tests set
   `LTC_MIRROR_DIR`, and `mirror::root` refuses Documents in test builds.
 
+- Dispatch order in `core.rs` matters: exact names go before prefix arms
+  (`every_method_reaches_a_handler` checks it).
+
 ## Next milestones (plan: core/UI split)
 1. ✅ Skeleton: protocol, `ltcd`, `ltc`, service install, schema.
 2. ✅ Recording (`recording.*`, `audio.*`), pipeline port (bit-exact plans),
@@ -100,7 +103,9 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
    UI until the core has a tz database). Calendar hosts: every address by default (one
    local user; `LTC_CALENDAR_ALLOWED_HOSTS` restricts). ✅ auto-transcribe + retention (`housekeeping.rs`). ✅ live transcription
    (`live_session.rs`: segmenter + one-at-a-time queue on the live slot, committed at Stop;
-   checked with a PipeWire null sink + fake whisper). Open: `agent.*`
+   checked with a PipeWire null sink + fake whisper). ✅ host work (`host.rs`: sound-server
+   log per recording → `meeting.soundServerLog`, keep-awake while recording, storage usage,
+   Thunderbird calendar scan). Open: `agent.*`
    (the UI chat's agent runs here).
 
 ## Commands
