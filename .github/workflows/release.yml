@@ -1,0 +1,102 @@
+# Core-only packages (no desktop app): ltcd + ltc + the whisper.cpp engine +
+# the speaker-detection runtime, for servers and terminal users.
+#   Linux x64/arm64: .tar.gz + .deb      Windows x64/arm64: .zip
+# Each package is smoke-tested on runners that can execute it (the packaged
+# core starts, answers and finds its engine). SHA256SUMS.txt covers them all.
+#
+# Trigger: push a tag v<version> matching Cargo.toml (a DRAFT release: review,
+# then publish), or run it by hand (build only; packages stay as artifacts).
+name: release
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # whisper.cpp release bundled as the engine (same as the desktop app).
+  WHISPER_CPP_VERSION: v1.9.4
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version $version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04,     target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc }
+          - { os: windows-latest,   target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux sound libraries for cpal (ALSA, PulseAudio)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpulse-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Cache the engine
+        id: engine-cache
+        uses: actions/cache@v4
+        with:
+          path: target/engine
+          key: lt-whisper-${{ env.WHISPER_CPP_VERSION }}-${{ matrix.target }}-${{ hashFiles('scripts/build-engine.sh') }}
+      - name: Build the engine (whisper.cpp)
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: scripts/build-engine.sh ${{ matrix.target }} "$WHISPER_CPP_VERSION"
+      - name: Speaker-detection runtime
+        shell: bash
+        run: scripts/fetch-diarizer.sh ${{ matrix.target }} target/diarize
+      - name: Build ltcd + ltc
+        run: cargo build --release --locked --target ${{ matrix.target }} -p ltcd -p ltc
+      - name: Package (and smoke-test)
+        shell: bash
+        run: scripts/package.sh ${{ matrix.target }} ${{ needs.version.outputs.version }} target/dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ matrix.target }}
+          path: target/dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "v$VERSION" * --repo "$GITHUB_REPOSITORY" --draft \
+            --title "local-transcript-core $VERSION" \
+            --notes "Core-only packages (service + CLI + terminal UI, no desktop app) for Linux and Windows. The desktop app bundles the same core: https://github.com/Local-transcript/ui/releases"

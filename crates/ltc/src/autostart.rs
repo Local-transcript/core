@@ -15,8 +15,15 @@ pub fn ltcd_path() -> PathBuf {
     PathBuf::from(name)
 }
 
+/// A client pointed at its own core (`LTC_SOCKET` / `LTC_DATA_DIR`, as in
+/// tests and scripts) starts `ltcd` with that environment, never the installed
+/// service (which serves the default socket and data).
+pub fn custom_core() -> bool {
+    ["LTC_SOCKET", "LTC_DATA_DIR"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
 pub async fn start_core() -> Result<(), String> {
-    if !crate::service::start_if_installed() {
+    if custom_core() || !crate::service::start_if_installed() {
         let mut cmd = std::process::Command::new(ltcd_path());
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         #[cfg(unix)]

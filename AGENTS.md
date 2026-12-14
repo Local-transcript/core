@@ -102,8 +102,10 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
    `transcription.start|cancel`, voxtype, `migrate.*` (files), WebM/MP4/AAC
    decoding. ✅ The `ui` repo (Local-transcript/ui) imports the old webview data.
 2b. CLI mode: ✅ `ltc record start|pause|resume|stop|status` (attached level meter,
-   Ctrl+C saves), ✅ `ltc transcribe <id>` (progress, Ctrl+C cancels), ✅ `ltc devices`;
-   open: core-only packages, then `ltc tui` (ratatui).
+   Ctrl+C saves), ✅ `ltc transcribe <id>` (progress, Ctrl+C cancels), ✅ `ltc devices`,
+   ✅ generated `ltc <namespace> <method>`, ✅ `ltc tui`, ✅ `local-transcribe --cli|tui` (ui repo),
+   ✅ core-only packages (`.github/workflows/release.yml` + `scripts/package.sh`: tar.gz/.deb/zip,
+   smoke-tested; tag `v<version>` → draft release).
 3. ✅ Summaries (LLM presets, claude/opencode, `ltc summarize`), ✅ network log,
    ✅ export + meeting folders, ✅ GitLab (`gitlab.rs`, `actions.rs`), ✅ calendar
    create/draft/list (`calendar_events.rs`; reading ICS/RRULE with time zones stays in the

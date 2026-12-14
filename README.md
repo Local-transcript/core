@@ -13,7 +13,16 @@ ltc    the command line: ltc ls · ltc show <id> · ltc search … · ltc api �
 Supported: Linux and Windows. **macOS is not supported for now** (no CI); its
 code paths (launchd, CoreAudio tap) are kept for later.
 
-## Install (from source)
+## Install
+
+**Packages** (core only, no desktop app): [Releases](https://github.com/Local-transcript/core/releases)
+have `local-transcript-core-<version>-linux-{amd64,arm64}.tar.gz` / `.deb` and
+`…-windows-{x64,arm64}.zip`, each with `ltcd`, `ltc`, the whisper.cpp engine (`lt-whisper`) and
+speaker detection (`diarize/`). Keep the files together; the `.deb` puts them in
+`/usr/lib/local-transcript-core` with `ltc`/`ltcd` in `/usr/bin`. The desktop app bundles the same
+core (`local-transcribe --cli …`).
+
+### From source
 
 ```sh
 cargo build --release
