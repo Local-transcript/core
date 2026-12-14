@@ -160,6 +160,12 @@ pub static METHODS: &[Method] = &[
         &[p("path", "string", "absolute folder, or empty"), o("moveFiles", "boolean", "move the existing meeting folders")],
         "{path}",
     ),
+    m(
+        "retention.apply",
+        "Apply the keep-audio setting (30d | exported | always) now: remove audio of transcribed meetings, keep transcripts. The core also runs it at start and daily.",
+        &[o("dryRun", "boolean", "only list the meetings it would touch")],
+        "{meetingIds}",
+    ),
     // --- migration from the desktop app -------------------------------------
     m("migrate.scan", "What the desktop app (io.localtranscribe.app) left that the core can import: native recordings, settings.", &[], "{found, dataDir, configDir, recordings, settingsKeys, importedAt}"),
     m(

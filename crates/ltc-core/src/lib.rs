@@ -37,6 +37,7 @@ pub mod summary;
 mod netlog;
 pub mod export;
 pub mod mirror;
+mod housekeeping;
 mod privacy;
 mod queue;
 mod recordings;

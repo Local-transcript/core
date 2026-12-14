@@ -122,6 +122,7 @@ impl Core {
         }
         let id = given.clone().unwrap_or_else(new_id);
         let title = text("title").unwrap_or_else(|| default_title(now));
+        let live = params.get("live").and_then(Value::as_bool).unwrap_or(false);
         // The meeting folder gets the audio while it records, unless the user
         // turned the folder copy off (or the client chose a path itself).
         let mirror_path = match text("mirrorPath") {
@@ -139,7 +140,7 @@ impl Core {
             microphone: text("microphone"),
             output: text("output"),
             mirror_path,
-            live: params.get("live").and_then(Value::as_bool).unwrap_or(false),
+            live,
             started_at: params.get("startedAt").and_then(Value::as_u64).unwrap_or(now),
         };
         let root = recordings::root(self.data_dir());
@@ -179,6 +180,9 @@ impl Core {
             return Err(e);
         }
         self.emit("meeting.changed", json!({ "id": id, "change": "created" }));
+        if live {
+            crate::util::lock(&self.live_recordings).insert(id.clone());
+        }
         self.emit("recording.state", json!({ "meetingId": id, "state": "recording" }));
         self.watch_recording(id.clone());
         Ok(json!({ "meetingId": id, "mimeType": reply.mime_type, "inputs": reply.inputs }))
@@ -234,6 +238,8 @@ impl Core {
         // The meeting folder: transcript files, meeting.json, and the audio
         // when the recorder could not append it live.
         self.mirror_later(id.clone(), "if-missing");
+        let live = crate::util::lock(&self.live_recordings).remove(&id);
+        self.auto_transcribe_later(id.clone(), live);
         self.emit("meeting.changed", json!({ "id": id, "change": "updated" }));
         Ok(json!({
             "meetingId": id, "mimeType": reply.mime_type, "durationMs": reply.duration_ms, "chunkCount": reply.chunk_count,

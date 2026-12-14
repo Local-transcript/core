@@ -44,6 +44,7 @@ async fn main() {
 async fn run() -> Result<(), String> {
     let socket = ltc_protocol::socket_path();
     let core = Core::open(CoreConfig::from_env())?;
+    core.start_background();
     let listener = listener::Listener::bind(&socket).await?;
     log(format!("{} listening on {} (data: {})", ltc_core::core::VERSION, socket.display(), core.data_dir().display()));
 

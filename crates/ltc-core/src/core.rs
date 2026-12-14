@@ -53,6 +53,8 @@ pub struct Core {
     /// Long calls in flight (transcription, downloads, diarization).
     busy: AtomicUsize,
     pub(crate) mirror_dir: Option<PathBuf>,
+    /// Recordings started with live transcription (no auto-transcribe at Stop).
+    pub(crate) live_recordings: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Methods that make the core "busy" (shutdown { whenIdle } refuses).
@@ -88,6 +90,7 @@ impl Core {
             started: Instant::now(),
             busy: AtomicUsize::new(0),
             mirror_dir: config.mirror_dir,
+            live_recordings: Default::default(),
         }))
     }
 
@@ -315,6 +318,7 @@ impl Core {
             m if m.starts_with("transcription.") => ok(self.transcription(m, params).await?),
             m if m.starts_with("summary.") => ok(self.summary(m, params).await?),
             m if m.starts_with("export.") || m.starts_with("mirror.") => self.export_methods(m, params).await,
+            m if m.starts_with("retention.") => ok(self.retention_methods(m, params).await?),
             "migrate.scan" | "migrate.importFiles" => {
                 let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
                 let scan = method == "migrate.scan";
@@ -359,6 +363,10 @@ impl Core {
             CommandError::NotFound(m) => RpcError::new(ltc_protocol::codes::METHOD_NOT_FOUND, m),
             CommandError::Forbidden(m) | CommandError::Failed(m) => RpcError::failed(m),
         })
+    }
+
+    pub(crate) async fn engine_json(&self, command: &str, params: Value) -> Result<Value, RpcError> {
+        self.engine_call(command, params).await
     }
 
     async fn engine_call(&self, command: &str, params: Value) -> Result<Value, RpcError> {
@@ -457,7 +465,7 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe", "migrate.scan", "migrate.importFiles",
         ];
         for m in ltc_protocol::METHODS {
-            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror."].iter().any(|p| m.name.starts_with(p));
+            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention."].iter().any(|p| m.name.starts_with(p));
             assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }
