@@ -95,7 +95,7 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
    Ctrl+C saves), ✅ `ltc transcribe <id>` (progress, Ctrl+C cancels), ✅ `ltc devices`;
    open: core-only packages, then `ltc tui` (ratatui).
 3. ✅ Summaries (LLM presets, claude/opencode, `ltc summarize`), ✅ network log,
-   ✅ export + meeting folders. Open: GitLab, calendar builders + ICS,
+   ✅ export + meeting folders, ✅ GitLab (`gitlab.rs`, `actions.rs`). Open: calendar builders + ICS,
    live, auto-transcribe, retention, `agent.*`
    (the UI chat's agent runs here).
 

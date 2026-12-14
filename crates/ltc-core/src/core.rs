@@ -318,6 +318,7 @@ impl Core {
             m if m.starts_with("transcription.") => ok(self.transcription(m, params).await?),
             m if m.starts_with("summary.") => ok(self.summary(m, params).await?),
             m if m.starts_with("export.") || m.starts_with("mirror.") => self.export_methods(m, params).await,
+            m if m.starts_with("gitlab.") => ok(self.gitlab(m, params).await?),
             m if m.starts_with("retention.") => ok(self.retention_methods(m, params).await?),
             "migrate.scan" | "migrate.importFiles" => {
                 let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
@@ -465,7 +466,7 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe", "migrate.scan", "migrate.importFiles",
         ];
         for m in ltc_protocol::METHODS {
-            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention."].iter().any(|p| m.name.starts_with(p));
+            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab."].iter().any(|p| m.name.starts_with(p));
             assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }

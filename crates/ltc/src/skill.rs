@@ -35,6 +35,9 @@ same API: anything the app can do, you can do here.
 - `ltc search <words>`: full-text search over transcripts.
 - `ltc rename <id> <title>`, `ltc rm <id> --yes` (deletes audio too).
 - `ltc export <id> --format txt|md|json|agenda|audio [-o FILE]` (the same files the app writes).
+- GitLab (setting `gitlab-config`): `ltc call gitlab.upload '{"meetingId":"…","what":"transcript"}'`
+  (summary | agenda | wikiSummary), `gitlab.issues` (summary action items → issues). The core
+  records the results on the meeting and in the network log.
 - Meeting folders: after Stop and after each transcription the core copies the meeting to
   `<Documents>/Local Transcribe/<title>-<id8>/` (setting `storage-dir` moves it, setting
   `desktop-save-to-disk` = "false" turns it off). `ltc call mirror.dir`, `mirror.meeting`.

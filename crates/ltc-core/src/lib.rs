@@ -38,6 +38,8 @@ mod netlog;
 pub mod export;
 pub mod mirror;
 mod housekeeping;
+pub mod actions;
+pub mod gitlab;
 mod privacy;
 mod queue;
 mod recordings;

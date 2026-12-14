@@ -160,6 +160,33 @@ pub static METHODS: &[Method] = &[
         &[p("path", "string", "absolute folder, or empty"), o("moveFiles", "boolean", "move the existing meeting folders")],
         "{path}",
     ),
+    // --- GitLab team sharing (setting `gitlab-config`: url, project, token, target, branch, labels, …)
+    m("gitlab.config", "The saved GitLab settings (the token masked) and what is missing.", &[], "GitlabConfig & {problem}"),
+    m("gitlab.test", "Check the token and that the project is reachable.", &[o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")], "{username, project}"),
+    m(
+        "gitlab.upload",
+        "Upload a meeting's transcript, summary or agenda (wiki page / issue / repository file per `target`); recorded on the meeting.",
+        &[p("meetingId", "string", "meeting id"), o("what", "string", "transcript (default) | summary | agenda | wikiSummary"), o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")],
+        "{url, target}",
+    ),
+    m(
+        "gitlab.issues",
+        "One issue per summary action item (owner assigned when one member matches, due date when it is a date); recorded on the meeting.",
+        &[
+            p("meetingId", "string", "meeting id"),
+            o("items", "string[]", "action item lines (default: those without an issue)"),
+            o("project", "string", "another project path"),
+            o("overrides", "object", "per item line: {title?, assigneeId?, labels?}"),
+            o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`"),
+        ],
+        "{created: [{item, url, iid?, assignee?, project}], error: string | null}",
+    ),
+    m("gitlab.projects", "Projects for the pickers.", &[o("search", "string", "filter"), o("groupId", "integer", "only this group's"), o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")], "[{id, path, name, webUrl}]"),
+    m("gitlab.groups", "Groups for the pickers.", &[o("search", "string", "filter"), o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")], "[{id, path, name}]"),
+    m("gitlab.people", "Members of a project or group, with public e-mails.", &[o("project", "string", "project path"), o("groupId", "integer", "group id"), o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")], "[{id, username, name, email?}]"),
+    m("gitlab.members", "Project members (assignee picker).", &[o("project", "string", "project path"), o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")], "[{id, username, name}]"),
+    m("gitlab.labels", "Project labels.", &[o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")], "string[]"),
+    m("gitlab.issueStates", "Open/closed state of issues.", &[p("iids", "integer[]", "issue numbers"), o("project", "string", "project path"), o("config", "object", "GitlabConfig fields over the saved setting `gitlab-config`")], "{iid: opened | closed}"),
     m(
         "retention.apply",
         "Apply the keep-audio setting (30d | exported | always) now: remove audio of transcribed meetings, keep transcripts. The core also runs it at start and daily.",
