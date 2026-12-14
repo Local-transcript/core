@@ -98,7 +98,9 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
    ✅ export + meeting folders, ✅ GitLab (`gitlab.rs`, `actions.rs`), ✅ calendar
    create/draft/list (`calendar_events.rs`; reading ICS/RRULE with time zones stays in the
    UI until the core has a tz database). Calendar hosts: every address by default (one
-   local user; `LTC_CALENDAR_ALLOWED_HOSTS` restricts). ✅ auto-transcribe + retention (`housekeeping.rs`). Open: live, `agent.*`
+   local user; `LTC_CALENDAR_ALLOWED_HOSTS` restricts). ✅ auto-transcribe + retention (`housekeeping.rs`). ✅ live transcription
+   (`live_session.rs`: segmenter + one-at-a-time queue on the live slot, committed at Stop;
+   checked with a PipeWire null sink + fake whisper). Open: `agent.*`
    (the UI chat's agent runs here).
 
 ## Commands

@@ -84,7 +84,9 @@ pub static METHODS: &[Method] = &[
             o("title", "string", "meeting title (default: Meeting <date time>)"),
             o("microphone", "string", "microphone id or name (default: the system's)"),
             o("output", "string", "output to record system sound from (default: the system's)"),
-            o("live", "boolean", "keep 16 kHz audio for live transcription (`recording.liveTake`)"),
+            o("live", "boolean", "transcribe while recording; at Stop the live text becomes the transcript (`live.status`, events live.segment/live.state)"),
+            o("liveModel", "string", "live model (default: setting live-transcription-model, else base)"),
+            o("language", "string", "live language (default: the transcription language)"),
             o("agenda", "object", "MeetingAgenda {items, updatedAt}"),
             o("mirrorPath", "string", "also append the audio to this file while recording"),
             o("meetingId", "string", "record into this meeting (a client that keeps its own record); default: a new one"),
@@ -208,6 +210,13 @@ pub static METHODS: &[Method] = &[
     m("models.progress", "Download progress of a model.", &[p("name", "string", "model name")], "{received, total, done}"),
     m("asr.transcribe", "Transcribe prepared 16 kHz mono WAV audio (base64).", &[p("request", "object", "TranscribeRequest {audio, model?, language?, …}")], "NativeSegment[]"),
     m("asr.cancel", "Cancel the running transcription.", &[], "null"),
+    m(
+        "live.status",
+        "The live transcription of the running recording (or of `meetingId` while it drains after Stop); null when none.",
+        &[o("meetingId", "string", "meeting id")],
+        "{meetingId, model, status: listening|transcribing|finishing|stopped|failed, segments, pending, error} | null",
+    ),
+    m("live.stop", "Stop live transcription (the meeting stays untranscribed; the recording goes on).", &[o("meetingId", "string", "meeting id")], "{stopped}"),
     m("live.transcribe", "Transcribe one live utterance.", &[p("request", "object", "{audio, sampleRate, model, language?}")], "NativeSegment[]"),
     m("live.cancel", "Cancel live transcription.", &[], "null"),
     // --- speakers -----------------------------------------------------------
@@ -257,6 +266,8 @@ pub static EVENTS: &[(&str, &str)] = &[
     ("model.download", "{name, received, total, done}"),
     ("recording.state", "{meetingId, state: recording|paused|error|stopped, error?, errorKind?}"),
     ("recording.levels", "{meetingId, state, elapsedMs, levels (dBFS per input), chunks, unsavedChunks}: 4 times a second while recording"),
+    ("live.segment", "{id, meetingId, sequence, startMs, endMs, text}: one transcribed utterance while recording"),
+    ("live.state", "the live.status snapshot, on every change"),
     ("job.progress", "{job: transcription|diarize|live|summary, meetingId?, stage: queued|loading-model|decoding-audio|transcribing|saving|done|failed|cancelled, percent?, error?}"),
 ];
 

@@ -41,6 +41,9 @@ same API: anything the app can do, you can do here.
 - Calendar (setting `calendar-config`): `calendar.draft {meetingId, item?}` shows the event an
   action item (or the summary) becomes; `calendar.createEvent` creates it (recorded on the
   meeting); `calendar.list {start, end}` returns the server's raw reply for a range.
+- Live transcription: `recording.start {…, "live": true}` transcribes while recording (model:
+  setting `live-transcription-model`, default `base`); `live.status` shows the text so far;
+  at Stop it becomes the transcript (`transcriptSource.kind = "live"`). `live.stop` drops it.
 - Meeting folders: after Stop and after each transcription the core copies the meeting to
   `<Documents>/Local Transcribe/<title>-<id8>/` (setting `storage-dir` moves it, setting
   `desktop-save-to-disk` = "false" turns it off). `ltc call mirror.dir`, `mirror.meeting`.

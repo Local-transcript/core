@@ -182,6 +182,11 @@ impl Core {
         self.emit("meeting.changed", json!({ "id": id, "change": "created" }));
         if live {
             crate::util::lock(&self.live_recordings).insert(id.clone());
+            let settings = self.settings_map().await;
+            let setting = |k: &str| settings[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+            let model = text("liveModel").or_else(|| setting("live-transcription-model")).unwrap_or_else(|| crate::live_session::RECOMMENDED_MODEL.into());
+            let language = text("language").or_else(|| setting("asr-language-desktop")).or_else(|| setting("transcription.language"));
+            self.start_live(id.clone(), model, language);
         }
         self.emit("recording.state", json!({ "meetingId": id, "state": "recording" }));
         self.watch_recording(id.clone());
@@ -222,8 +227,14 @@ impl Core {
         let Some(id) = recorder::status(false).meeting_id else {
             return Err(failed("No recording is running."));
         };
+        // Live transcription takes the last audio before the recorder stops.
+        let live_running = self.final_live_feed(&id);
         let reply = off(recorder::stop).await?.map_err(failed)?;
         let mut patch = Map::new();
+        if live_running {
+            // The live text becomes the transcript once its queue drained.
+            patch.insert("transcriptionStatus".into(), json!("processing"));
+        }
         patch.insert("endedAt".into(), json!(now_ms()));
         patch.insert("durationMs".into(), json!(reply.duration_ms));
         patch.insert("chunkCount".into(), json!(reply.chunk_count));

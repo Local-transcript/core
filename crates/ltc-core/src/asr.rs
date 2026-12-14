@@ -323,20 +323,29 @@ pub async fn transcribe_samples(
             return Err(format!("Invalid model name: {m}"));
         }
     }
-    run_queued(engine, user, move |models_dir, tmp_dir, backend| {
-        if samples.is_empty() {
-            return Ok(None);
-        }
-        // voxtype resolves its own models by name.
-        let model_path = if backend.name == "voxtype" { PathBuf::new() } else { resolve_model(models_dir, model.as_deref())? };
-        std::fs::create_dir_all(tmp_dir).map_err(|e| format!("Could not create the scratch folder: {e}"))?;
-        let base = unique_path(tmp_dir, "asr");
-        let wav = PathBuf::from(format!("{}.wav", base.to_string_lossy()));
-        let prepared = Prepared { wav, base, model_path, model, language };
-        write_wav(&prepared.wav, &samples)?;
-        Ok(Some(prepared))
-    })
-    .await
+    run_queued(engine, user, move |models_dir, tmp_dir, backend| prepare_samples(models_dir, tmp_dir, backend, &samples, model, language)).await
+}
+
+/// A scratch WAV of 16 kHz samples plus the resolved model (None: nothing to send).
+pub fn prepare_samples(
+    models_dir: &Path,
+    tmp_dir: &Path,
+    backend: &Backend,
+    samples: &[f32],
+    model: Option<String>,
+    language: Option<String>,
+) -> Result<Option<Prepared>, String> {
+    if samples.is_empty() {
+        return Ok(None);
+    }
+    // voxtype resolves its own models by name.
+    let model_path = if backend.name == "voxtype" { PathBuf::new() } else { resolve_model(models_dir, model.as_deref())? };
+    std::fs::create_dir_all(tmp_dir).map_err(|e| format!("Could not create the scratch folder: {e}"))?;
+    let base = unique_path(tmp_dir, "asr");
+    let wav = PathBuf::from(format!("{}.wav", base.to_string_lossy()));
+    let prepared = Prepared { wav, base, model_path, model, language };
+    write_wav(&prepared.wav, samples)?;
+    Ok(Some(prepared))
 }
 
 async fn run_queued(

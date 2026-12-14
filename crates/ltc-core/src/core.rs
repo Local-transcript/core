@@ -70,6 +70,8 @@ pub struct Core {
     pub(crate) live_recordings: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Calendar event UIDs stay distinct when created back to back.
     pub(crate) last_event_at: std::sync::Mutex<u64>,
+    /// Live transcription sessions by meeting (the recording's, then its drain).
+    pub(crate) live_sessions: std::sync::Mutex<std::collections::HashMap<String, Arc<crate::live_session::Session>>>,
 }
 
 /// Methods that make the core "busy" (shutdown { whenIdle } refuses).
@@ -107,6 +109,7 @@ impl Core {
             mirror_dir: config.mirror_dir,
             live_recordings: Default::default(),
             last_event_at: Default::default(),
+            live_sessions: Default::default(),
         }))
     }
 
@@ -335,6 +338,7 @@ impl Core {
             m if m.starts_with("summary.") => ok(self.summary(m, params).await?),
             m if m.starts_with("export.") || m.starts_with("mirror.") => self.export_methods(m, params).await,
             m if m.starts_with("gitlab.") => ok(self.gitlab(m, params).await?),
+            "live.status" | "live.stop" => ok(self.live_methods(method, params).await?),
             "calendar.config" | "calendar.draft" | "calendar.createEvent" | "calendar.list" => ok(self.calendar_events(method, params).await?),
             m if m.starts_with("retention.") => ok(self.retention_methods(m, params).await?),
             "migrate.scan" | "migrate.importFiles" => {
@@ -483,7 +487,7 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe", "migrate.scan", "migrate.importFiles",
         ];
         for m in ltc_protocol::METHODS {
-            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab.", "calendar."].iter().any(|p| m.name.starts_with(p));
+            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab.", "calendar.", "live."].iter().any(|p| m.name.starts_with(p));
             assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }
