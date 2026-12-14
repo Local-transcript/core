@@ -221,8 +221,9 @@ pub fn send(req: &CalendarCreateRequest, allowed: &[String]) -> Result<String, S
         .as_deref()
         .filter(|username| !username.is_empty())
         .filter(|_| !headers.contains_key(header::AUTHORIZATION));
-    if basic.is_some() && req.use_ntlm && req.provider == "ews" {
-        return Err("NTLM is unavailable in the server edition. Configure EWS with Basic or Bearer authentication.".into());
+    if let Some(username) = basic.filter(|_| req.use_ntlm && req.provider == "ews") {
+        // On-prem Exchange: reqwest has no NTLM, curl does.
+        return ntlm_send(req, &url, username, allowed);
     }
     if let Some(username) = basic {
         basic_auth(
@@ -246,6 +247,65 @@ pub fn send(req: &CalendarCreateRequest, allowed: &[String]) -> Result<String, S
     Ok(response_body(response, MAX_CALENDAR_BODY, false)?
         .trim()
         .to_string())
+}
+
+/// EWS with NTLM through the system curl, dialling only the addresses that
+/// passed the allow-list (`--resolve`), no proxy, no redirects.
+fn ntlm_send(req: &CalendarCreateRequest, url: &Url, username: &str, allowed: &[String]) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let host = url.host_str().ok_or("Calendar endpoint has no host.")?;
+    let port = url.port_or_known_default().ok_or("Calendar endpoint has no port.")?;
+    let addresses: Vec<SocketAddr> = match url.host() {
+        Some(Host::Ipv4(ip)) => vec![SocketAddr::new(ip.into(), port)],
+        Some(Host::Ipv6(ip)) => vec![SocketAddr::new(ip.into(), port)],
+        _ => (host, port).to_socket_addrs().map_err(|_| "Could not resolve the calendar endpoint.")?.collect(),
+    };
+    check_addresses(host, &addresses, allowed)?;
+    let pins: Vec<String> = addresses
+        .iter()
+        .map(|a| match a.ip() {
+            IpAddr::V6(ip) => format!("[{ip}]"),
+            IpAddr::V4(ip) => ip.to_string(),
+        })
+        .collect();
+    let mut cmd = crate::proc::command("curl");
+    cmd.args(["-sS", "-f", "--ntlm", "--noproxy", "*", "--max-redirs", "0", "-X", &req.method])
+        .args(["--connect-timeout", "15", "--max-time", "60"])
+        .arg("--resolve")
+        .arg(format!("{}:{port}:{}", host.trim_matches(['[', ']']), pins.join(",")))
+        .arg("-H")
+        .arg(format!("Content-Type: {}", req.content_type));
+    for h in &req.headers {
+        cmd.arg("-H").arg(h);
+    }
+    // The password goes on stdin as a config line, never on the command line.
+    let password = req.password.as_deref().unwrap_or_default();
+    let quote = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+    let body_file = tempfile::NamedTempFile::new().map_err(|e| format!("Could not stage the calendar request: {e}"))?;
+    std::fs::write(body_file.path(), req.body.as_bytes()).map_err(|e| format!("Could not stage the calendar request: {e}"))?;
+    if req.method != "GET" {
+        cmd.arg("--data-binary").arg(format!("@{}", body_file.path().display()));
+    }
+    cmd.args(["-K", "-"]).arg(url.as_str()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("Could not run curl for NTLM: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("Could not pass the credentials to curl.")?
+        .write_all(format!("user = \"{}:{}\"\n", quote(username), quote(password)).as_bytes())
+        .map_err(|e| format!("Could not pass the credentials to curl: {e}"))?;
+    let out = child.wait_with_output().map_err(|e| format!("Calendar request failed: {e}"))?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if detail.contains("does not support") {
+            return Err("This computer's curl has no NTLM support. Configure EWS with Basic or Bearer authentication.".into());
+        }
+        return Err(if detail.is_empty() { "Calendar server rejected the request (ews).".into() } else { format!("Calendar request failed (ews): {detail}") });
+    }
+    let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    text.truncate(MAX_CALENDAR_BODY as usize);
+    Ok(text)
 }
 
 /// Cheap per-provider connectivity check (creates nothing).
@@ -384,6 +444,60 @@ pub fn probe(req: &ProbeRequest, allowed: &[String]) -> Result<ProbeResponse, St
 mod tests {
     use super::*;
     use std::{io::Write, net::TcpListener};
+
+    fn ews_ntlm(endpoint: String) -> CalendarCreateRequest {
+        CalendarCreateRequest {
+            provider: "ews".into(),
+            endpoint,
+            username: Some("DOMAIN\\me".into()),
+            password: Some("p\"w".into()),
+            token: None,
+            content_type: "text/xml; charset=utf-8".into(),
+            body: "<soap/>".into(),
+            use_ntlm: true,
+            method: "POST".into(),
+            headers: vec![],
+        }
+    }
+
+    #[test]
+    fn ews_ntlm_goes_through_curl_to_the_checked_address_only() {
+        // Not allow-listed: refused before curl runs.
+        assert!(send(&ews_ntlm("http://127.0.0.1:9/x".into()), &["10.0.0.0/8".into()]).unwrap_err().contains("restricted address"));
+        let version = crate::proc::command("curl").arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        if !version.lines().any(|l| l.starts_with("Features:") && l.contains("NTLM")) {
+            // Some curl builds have no NTLM: the error says what to use instead.
+            if !version.is_empty() {
+                let err = send(&ews_ntlm("http://127.0.0.1:9/x".into()), &["127.0.0.1/32".into()]).unwrap_err();
+                assert!(err.contains("Basic or Bearer") || err.contains("Calendar request failed"), "{err}");
+            }
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    Err(e) => panic!("curl never connected: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n<ok>").unwrap();
+            request
+        });
+        let out = send(&ews_ntlm(format!("http://localhost:{port}/EWS/Exchange.asmx")), &["127.0.0.1/32".into(), "::1/128".into()]);
+        let request = server.join().unwrap();
+        assert!(request.contains("Authorization: NTLM "), "{request}");
+        assert!(!request.contains("p\"w"));
+        assert_eq!(out.unwrap(), "<ok>");
+    }
 
     #[test]
     fn rejects_restricted_addresses_including_mapped_ipv4() {
