@@ -31,6 +31,7 @@ async fn start() -> (Daemon, Client) {
     let child = Command::new(env!("CARGO_BIN_EXE_ltcd"))
         .env("LTC_SOCKET", &socket)
         .env("LTC_DATA_DIR", dir.path().join("data"))
+        .env("LTC_MIRROR_DIR", dir.path().join("folders"))
         .env("LTC_MODELS_DIR", dir.path().join("models"))
         .spawn()
         .unwrap();
@@ -94,6 +95,7 @@ async fn errors_are_typed_and_a_second_core_refuses_to_start() {
     let second = Command::new(env!("CARGO_BIN_EXE_ltcd"))
         .env("LTC_SOCKET", &daemon.socket)
         .env("LTC_DATA_DIR", daemon.dir.path().join("data2"))
+        .env("LTC_MIRROR_DIR", daemon.dir.path().join("folders2"))
         .output()
         .unwrap();
     assert!(!second.status.success());

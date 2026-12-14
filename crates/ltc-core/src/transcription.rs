@@ -112,7 +112,10 @@ impl Core {
             let out = core.run_transcription(&mid, &opts, &flag).await;
             crate::util::lock(&core.transcriptions.running).remove(&mid);
             match &out {
-                Ok(count) => core.progress(&mid, "done", 1.0, json!({ "segments": count })),
+                Ok(count) => {
+                    core.progress(&mid, "done", 1.0, json!({ "segments": count }));
+                    core.mirror_later(mid.clone(), "if-missing");
+                }
                 Err(e) if e == CANCELLED => {
                     let dir = core.ctx.user_dir.clone();
                     let id2 = mid.clone();
@@ -318,7 +321,7 @@ mod tests {
         let data = root.path().join("data");
         std::fs::create_dir_all(data.join("models")).unwrap();
         std::fs::write(data.join("models/ggml-base.en.bin"), b"model").unwrap();
-        let core = Core::open(crate::core::CoreConfig { data_dir: data.clone(), models_dir: None, whisper_cli: Some(cli), diarize_dir: None }).unwrap();
+        let core = Core::open(crate::core::CoreConfig { data_dir: data.clone(), models_dir: None, whisper_cli: Some(cli), diarize_dir: None, mirror_dir: Some(std::env::temp_dir().join(format!("ltc-test-mirror-{}", std::process::id()))) }).unwrap();
 
         db::put(&mut db::open(&data).unwrap(), "meetings", &json!({ "id": "m1", "title": "t", "createdAt": 1, "startedAt": 1, "endedAt": 2, "transcriptionStatus": "failed", "transcriptionError": "old" })).unwrap();
         // 7 s of a modulated tone at 48 kHz.

@@ -117,29 +117,12 @@ fn transcript_text(segments: &[Value]) -> String {
 
 /// Transcript exports built from `meetings.get`; audio from `recordings.read`.
 pub async fn export(client: &Client, id: &str, format: &str) -> Result<Vec<u8>, CliError> {
-    if format == "audio" {
-        let (_, bytes) = client.call_raw("recordings.read", json!({ "meetingId": id, "track": "" }), None).await?;
-        return Ok(bytes.unwrap_or_default());
+    if !matches!(format, "txt" | "md" | "json" | "agenda" | "audio") {
+        return Err(CliError::Usage(format!("Unknown format {format}: use txt, md, json, agenda or audio.")));
     }
-    let v = client.call("meetings.get", json!({ "id": id })).await?;
-    let m = &v["meeting"];
-    let segments = v["segments"].as_array().cloned().unwrap_or_default();
-    Ok(match format {
-        "txt" => transcript_text(&segments).into_bytes(),
-        "md" => {
-            let mut md = format!("# {}\n\n", s(m, "title"));
-            if let Some(summary) = m.get("summary").filter(|x| x.is_object()) {
-                md.push_str(&format!("## TL;DR\n\n{}\n\n", s(summary, "text")));
-            }
-            md.push_str("## Transcript\n\n");
-            for line in transcript_text(&segments).lines() {
-                md.push_str(&format!("- {line}\n"));
-            }
-            md.into_bytes()
-        }
-        "json" => serde_json::to_vec_pretty(&json!({ "meeting": m, "segments": segments })).unwrap_or_default(),
-        other => return Err(CliError::Usage(format!("Unknown format {other}: use txt, md, json or audio."))),
-    })
+    // The same files the app exports and writes to the meeting folder.
+    let (_, bytes) = client.call_raw("export.meeting", json!({ "meetingId": id, "format": format }), None).await?;
+    Ok(bytes.unwrap_or_default())
 }
 
 /// Download with a progress line (events on a second connection).

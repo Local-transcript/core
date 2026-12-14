@@ -35,6 +35,8 @@ pub mod recording;
 pub mod transcription;
 pub mod summary;
 mod netlog;
+pub mod export;
+pub mod mirror;
 mod privacy;
 mod queue;
 mod recordings;

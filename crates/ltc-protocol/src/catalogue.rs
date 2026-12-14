@@ -131,6 +131,28 @@ pub static METHODS: &[Method] = &[
     ),
     m("summary.test", "Check the AI assistant connection with a one-word prompt.", &[o("config", "object", "LlmConfig to test (default: the saved one)")], "{models}"),
     m("summary.agents", "Whether the OpenCode and Claude Code CLIs are installed (versions, models).", &[], "{opencode, claude}"),
+    // --- export + meeting folders ------------------------------------------
+    Method {
+        name: "export.meeting",
+        summary: "A meeting as a file: txt | md | json (transcript, agenda, speaker names) | agenda (Markdown) | audio (the recording's bytes).",
+        params: &[p("meetingId", "string", "meeting id"), o("format", "string", "txt | md | json | agenda | audio (default md)")],
+        result: "{bytes} + the file as the binary part",
+        binary_in: false,
+        binary_out: true,
+    },
+    m("mirror.dir", "The meeting-folders root (setting `storage-dir`, else Documents/Local Transcribe) and whether copying is on (`desktop-save-to-disk`).", &[], "{path, enabled}"),
+    m(
+        "mirror.meeting",
+        "Copy a meeting to its folder now (the core also does it after Stop and after each transcription).",
+        &[p("meetingId", "string", "meeting id"), o("audio", "string", "if-missing (default) | copy | skip"), o("force", "boolean", "even when copying is off")],
+        "{written: [paths]}",
+    ),
+    m(
+        "mirror.setDir",
+        "Use another folder for the meeting folders (empty = the default); with moveFiles the existing ones move there (never overwriting).",
+        &[p("path", "string", "absolute folder, or empty"), o("moveFiles", "boolean", "move the existing meeting folders")],
+        "{path}",
+    ),
     // --- migration from the desktop app -------------------------------------
     m("migrate.scan", "What the desktop app (io.localtranscribe.app) left that the core can import: native recordings, settings.", &[], "{found, dataDir, configDir, recordings, settingsKeys, importedAt}"),
     m(

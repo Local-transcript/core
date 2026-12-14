@@ -78,6 +78,14 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
   `network-log` (JSON text, the UI's format) and emits `network.request`;
   `privacy.rs` pins every source file that can open a connection.
 
+- `export.rs` / `mirror.rs`: the UI's transcript/agenda formatters
+  (`export.meeting`, `ltc export`) and the meeting folders (`mirror.*`), written
+  by the core after Stop and after each transcription; a new recording's audio
+  is appended there live (`recording.start` computes `mirrorPath`). Folder names
+  match the UI's `folderName` (JS `\w` is ASCII). **Tests must never write to the
+  real Documents folder:** test cores pass `mirror_dir`, the daemon tests set
+  `LTC_MIRROR_DIR`, and `mirror::root` refuses Documents in test builds.
+
 ## Next milestones (plan: core/UI split)
 1. ✅ Skeleton: protocol, `ltcd`, `ltc`, service install, schema.
 2. ✅ Recording (`recording.*`, `audio.*`), pipeline port (bit-exact plans),
@@ -86,8 +94,9 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
 2b. CLI mode: ✅ `ltc record start|pause|resume|stop|status` (attached level meter,
    Ctrl+C saves), ✅ `ltc transcribe <id>` (progress, Ctrl+C cancels), ✅ `ltc devices`;
    open: core-only packages, then `ltc tui` (ratatui).
-3. ✅ Summaries (LLM presets, claude/opencode, `ltc summarize`), ✅ network log. Open: GitLab, calendar builders + ICS,
-   export/disk mirror, live, auto-transcribe, retention, network log, `agent.*`
+3. ✅ Summaries (LLM presets, claude/opencode, `ltc summarize`), ✅ network log,
+   ✅ export + meeting folders. Open: GitLab, calendar builders + ICS,
+   live, auto-transcribe, retention, network log, `agent.*`
    (the UI chat's agent runs here).
 
 ## Commands

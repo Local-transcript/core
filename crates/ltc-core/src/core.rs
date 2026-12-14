@@ -24,6 +24,9 @@ pub struct CoreConfig {
     /// whisper-cli; `None` = discover (PATH, bundled `lt-whisper`).
     pub whisper_cli: Option<PathBuf>,
     pub diarize_dir: Option<PathBuf>,
+    /// Meeting folders root, overriding setting `storage-dir` and Documents
+    /// (`LTC_MIRROR_DIR`; tests and sandboxes).
+    pub mirror_dir: Option<PathBuf>,
 }
 
 impl CoreConfig {
@@ -36,6 +39,7 @@ impl CoreConfig {
             models_dir: env("LTC_MODELS_DIR").or_else(crate::paths::desktop_models_dir),
             whisper_cli: env("WHISPER_CLI_PATH"),
             diarize_dir: env("LT_DIARIZE_DIR"),
+            mirror_dir: env("LTC_MIRROR_DIR"),
         }
     }
 }
@@ -48,6 +52,7 @@ pub struct Core {
     started: Instant,
     /// Long calls in flight (transcription, downloads, diarization).
     busy: AtomicUsize,
+    pub(crate) mirror_dir: Option<PathBuf>,
 }
 
 /// Methods that make the core "busy" (shutdown { whenIdle } refuses).
@@ -75,7 +80,15 @@ impl Core {
         // Transcriptions the last core did not finish.
         crate::transcription::recover_interrupted(&ctx.user_dir)?;
         let (events, _) = broadcast::channel(1024);
-        Ok(Arc::new(Self { engine, ctx, transcriptions: Default::default(), events, started: Instant::now(), busy: AtomicUsize::new(0) }))
+        Ok(Arc::new(Self {
+            engine,
+            ctx,
+            transcriptions: Default::default(),
+            events,
+            started: Instant::now(),
+            busy: AtomicUsize::new(0),
+            mirror_dir: config.mirror_dir,
+        }))
     }
 
     pub fn data_dir(&self) -> &std::path::Path {
@@ -301,6 +314,7 @@ impl Core {
             m if m.starts_with("recording.") || m.starts_with("audio.") => self.recording(m, params, binary).await,
             m if m.starts_with("transcription.") => ok(self.transcription(m, params).await?),
             m if m.starts_with("summary.") => ok(self.summary(m, params).await?),
+            m if m.starts_with("export.") || m.starts_with("mirror.") => self.export_methods(m, params).await,
             "migrate.scan" | "migrate.importFiles" => {
                 let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
                 let scan = method == "migrate.scan";
@@ -443,7 +457,7 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe", "migrate.scan", "migrate.importFiles",
         ];
         for m in ltc_protocol::METHODS {
-            let in_recording = ["recording.", "audio.", "transcription.", "summary."].iter().any(|p| m.name.starts_with(p));
+            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror."].iter().any(|p| m.name.starts_with(p));
             assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }

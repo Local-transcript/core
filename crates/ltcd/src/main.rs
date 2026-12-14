@@ -30,7 +30,7 @@ async fn main() {
             "ltcd {} — local-transcript-core service\n\n\
              Usage: ltcd            run in the foreground (the service manager does this)\n\n\
              Environment: LTC_SOCKET (socket path), LTC_DATA_DIR, LTC_MODELS_DIR,\n\
-             WHISPER_CLI_PATH, LT_DIARIZE_DIR.\nManage the service with `ltc service install|status|uninstall`.",
+             WHISPER_CLI_PATH, LT_DIARIZE_DIR, LTC_MIRROR_DIR (meeting folders).\nManage the service with `ltc service install|status|uninstall`.",
             ltc_core::core::VERSION
         );
         return;

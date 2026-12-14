@@ -121,12 +121,24 @@ impl Core {
             }
         }
         let id = given.clone().unwrap_or_else(new_id);
+        let title = text("title").unwrap_or_else(|| default_title(now));
+        // The meeting folder gets the audio while it records, unless the user
+        // turned the folder copy off (or the client chose a path itself).
+        let mirror_path = match text("mirrorPath") {
+            Some(p) => Some(std::path::PathBuf::from(p)),
+            None => {
+                let settings = self.settings_map().await;
+                crate::mirror::enabled(&settings).then(|| {
+                    crate::mirror::audio_path(&crate::mirror::root(&settings, self.mirror_dir.as_deref()), &json!({ "id": id, "title": title, "mimeType": "audio/ogg" }))
+                })
+            }
+        };
         let request = recorder::StartRequest {
             meeting_id: id.clone(),
             mode: mode.clone(),
             microphone: text("microphone"),
             output: text("output"),
-            mirror_path: text("mirrorPath").map(Into::into),
+            mirror_path,
             live: params.get("live").and_then(Value::as_bool).unwrap_or(false),
             started_at: params.get("startedAt").and_then(Value::as_u64).unwrap_or(now),
         };
@@ -135,7 +147,7 @@ impl Core {
 
         let mut meeting = json!({
             "id": id,
-            "title": text("title").unwrap_or_else(|| default_title(now)),
+            "title": title,
             "mode": mode,
             "createdAt": now,
             "startedAt": now,
@@ -219,6 +231,9 @@ impl Core {
         let mid = id.clone();
         off(move || db::patch(&mut db::open(&dir)?, "meetings", &mid, patch)).await?.map_err(failed)?;
         self.emit("recording.state", json!({ "meetingId": id, "state": "stopped" }));
+        // The meeting folder: transcript files, meeting.json, and the audio
+        // when the recorder could not append it live.
+        self.mirror_later(id.clone(), "if-missing");
         self.emit("meeting.changed", json!({ "id": id, "change": "updated" }));
         Ok(json!({
             "meetingId": id, "mimeType": reply.mime_type, "durationMs": reply.duration_ms, "chunkCount": reply.chunk_count,
