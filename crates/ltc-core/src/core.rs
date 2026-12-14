@@ -40,14 +40,19 @@ pub fn all_hosts() -> Vec<String> {
 
 impl CoreConfig {
     /// Defaults for this user, with `LTC_DATA_DIR`, `LTC_MODELS_DIR`,
-    /// `WHISPER_CLI_PATH` and `LT_DIARIZE_DIR` overrides.
+    /// `WHISPER_CLI_PATH` and `LT_DIARIZE_DIR` overrides (the diarizer otherwise
+    /// comes from `diarize/` next to `ltcd`).
     pub fn from_env() -> Self {
         let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         Self {
             data_dir: env("LTC_DATA_DIR").unwrap_or_else(crate::paths::data_dir),
             models_dir: env("LTC_MODELS_DIR").or_else(crate::paths::desktop_models_dir),
             whisper_cli: env("WHISPER_CLI_PATH"),
-            diarize_dir: env("LT_DIARIZE_DIR"),
+            // Else `diarize/` beside ltcd: core-only packages and the app's staged core.
+            diarize_dir: env("LT_DIARIZE_DIR").or_else(|| {
+                let d = std::env::current_exe().ok()?.parent()?.join("diarize");
+                d.is_dir().then_some(d)
+            }),
             mirror_dir: env("LTC_MIRROR_DIR"),
             calendar_allowed_hosts: std::env::var("LTC_CALENDAR_ALLOWED_HOSTS")
                 .ok()
