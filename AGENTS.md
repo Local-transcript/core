@@ -96,7 +96,7 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
    open: core-only packages, then `ltc tui` (ratatui).
 3. ✅ Summaries (LLM presets, claude/opencode, `ltc summarize`), ✅ network log,
    ✅ export + meeting folders. Open: GitLab, calendar builders + ICS,
-   live, auto-transcribe, retention, network log, `agent.*`
+   live, auto-transcribe, retention, `agent.*`
    (the UI chat's agent runs here).
 
 ## Commands

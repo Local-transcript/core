@@ -266,6 +266,35 @@ impl Core {
                 let written = self.mirror_meeting(&id()?, &audio, params["force"] == true).await.map_err(failed)?;
                 Ok((json!({ "written": written }), None))
             }
+            "mirror.writeFile" => {
+                // A file in the meeting folders (the webview recorder's live audio copy).
+                let rel = safe_relative(params["relativePath"].as_str().unwrap_or("")).map_err(failed)?;
+                let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, params["dataBase64"].as_str().unwrap_or(""))
+                    .map_err(|e| failed(format!("Invalid file payload: {e}")))?;
+                let (target, append) = (self.mirror_root().await.join(rel), params["append"] == true);
+                let path = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                    if let Some(dir) = target.parent() {
+                        std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+                    }
+                    if append {
+                        use std::io::Write;
+                        std::fs::OpenOptions::new().create(true).append(true).open(&target).and_then(|mut f| f.write_all(&bytes))
+                    } else {
+                        std::fs::write(&target, &bytes)
+                    }
+                    .map_err(|e| format!("Could not write {}: {e}", target.display()))?;
+                    Ok(target.to_string_lossy().into_owned())
+                })
+                .await
+                .map_err(|e| failed(e.to_string()))?
+                .map_err(failed)?;
+                Ok((json!(path), None))
+            }
+            "mirror.fileSize" => {
+                let rel = safe_relative(params["relativePath"].as_str().unwrap_or("")).map_err(failed)?;
+                let target = self.mirror_root().await.join(rel);
+                Ok((json!(std::fs::metadata(&target).ok().filter(|m| m.is_file()).map(|m| m.len())), None))
+            }
             "mirror.setDir" => {
                 let old = self.mirror_root().await;
                 let path = params["path"].as_str().unwrap_or("").trim().to_string();

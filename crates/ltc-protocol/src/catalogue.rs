@@ -148,6 +148,13 @@ pub static METHODS: &[Method] = &[
         "{written: [paths]}",
     ),
     m(
+        "mirror.writeFile",
+        "Write (or append to) a file inside the meeting folders.",
+        &[p("relativePath", "string", "path under the meeting-folders root (no .., not absolute)"), p("dataBase64", "string", "file bytes"), o("append", "boolean", "append instead of replacing")],
+        "absolute path written",
+    ),
+    m("mirror.fileSize", "Size of a file inside the meeting folders (null when missing).", &[p("relativePath", "string", "path under the root")], "integer | null"),
+    m(
         "mirror.setDir",
         "Use another folder for the meeting folders (empty = the default); with moveFiles the existing ones move there (never overwriting).",
         &[p("path", "string", "absolute folder, or empty"), o("moveFiles", "boolean", "move the existing meeting folders")],
