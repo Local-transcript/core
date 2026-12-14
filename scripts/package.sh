@@ -25,10 +25,12 @@ case "$TARGET" in
   *) echo "unsupported target: $TARGET" >&2; exit 2 ;;
 esac
 
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)" # absolute: the archive steps run from target/package
 NAME="local-transcript-core-$VERSION-$OS-$ARCH"
 STAGE="$ROOT/target/package/$NAME"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/licenses" "$OUT"
+mkdir -p "$STAGE/licenses"
 
 for bin in ltcd ltc; do
   cp "$ROOT/target/$TARGET/release/$bin$EXT" "$STAGE/$bin$EXT"

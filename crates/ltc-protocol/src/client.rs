@@ -130,9 +130,18 @@ async fn open(
     ConnectError,
 > {
     use tokio::net::windows::named_pipe::ClientOptions;
-    match ClientOptions::new().open(path) {
-        Ok(c) => Ok(tokio::io::split(c)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ConnectError::NotRunning(path.to_owned())),
-        Err(e) => Err(ConnectError::Io(e)),
+    // ERROR_PIPE_BUSY: the core is between one client and the next pipe
+    // instance (or starting up). Retry briefly, as tokio's docs advise.
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match ClientOptions::new().open(path) {
+            Ok(c) => return Ok(tokio::io::split(c)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ConnectError::NotRunning(path.to_owned())),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(ConnectError::Io(e)),
+        }
     }
 }
