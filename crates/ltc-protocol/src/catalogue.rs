@@ -212,7 +212,7 @@ pub static METHODS: &[Method] = &[
     ),
     // --- models + ASR -------------------------------------------------------
     m("models.status", "Transcription backend, acceleration and the recommended model.", &[], "NativeAsrStatus"),
-    m("models.list", "Installed models.", &[], "NativeModel[]"),
+    m("models.list", "The model catalogue: every known model with `installed`, size and accuracy.", &[], "NativeModel[]"),
     m("models.download", "Download a model (blocks until done; watch `model.download` events).", &[p("name", "string", "model name, e.g. large-v3-turbo-q5_0")], "null"),
     m("models.progress", "Download progress of a model.", &[p("name", "string", "model name")], "{received, total, done}"),
     m("asr.transcribe", "Transcribe prepared 16 kHz mono WAV audio (base64).", &[p("request", "object", "TranscribeRequest {audio, model?, language?, …}")], "NativeSegment[]"),

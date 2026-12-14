@@ -19,23 +19,14 @@ pub fn clock(ms: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{sec:02}") } else { format!("{m}:{sec:02}") }
 }
 
-/// Local date + time of a millisecond timestamp, without a time-zone crate:
-/// UTC calendar math, labelled as such.
+/// Local date + time of a millisecond timestamp (the time zone of this computer,
+/// like the default meeting titles).
 pub fn date(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
-    // Civil from days (Howard Hinnant).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", tod / 3600, (tod / 60) % 60)
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_millis_opt(ms) {
+        chrono::LocalResult::Single(t) | chrono::LocalResult::Ambiguous(t, _) => t.format("%Y-%m-%d %H:%M").to_string(),
+        chrono::LocalResult::None => String::new(),
+    }
 }
 
 pub fn status(v: &Value) {
@@ -91,8 +82,14 @@ pub fn hits(v: &Value) {
 }
 
 pub fn models(v: &Value) {
-    for m in v.as_array().cloned().unwrap_or_default() {
-        println!("{}", m.get("name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| m.to_string()));
+    // Installed first, then what can be downloaded.
+    let rows = v.as_array().cloned().unwrap_or_default();
+    for installed in [true, false] {
+        for m in rows.iter().filter(|m| (m["installed"] == true) == installed) {
+            let name = m.get("name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| m.to_string());
+            let mark = if installed { "installed" } else if m["recommended"] == true { "download (recommended)" } else { "download" };
+            println!("{name:<28} {mark}");
+        }
     }
 }
 
@@ -162,7 +159,9 @@ mod tests {
     fn clocks_and_dates() {
         assert_eq!(clock(65_000.0), "1:05");
         assert_eq!(clock(3_725_000.0), "1:02:05");
-        assert_eq!(date(0), "1970-01-01 00:00 UTC");
-        assert_eq!(date(1_765_620_000_000), "2025-12-13 10:00 UTC");
+        // Local time: the format, whatever this machine's zone.
+        let d = date(1_765_620_000_000);
+        assert_eq!(d.len(), 16);
+        assert!(d.starts_with("2025-12-1") && d.as_bytes()[13] == b':', "{d}");
     }
 }

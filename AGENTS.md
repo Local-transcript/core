@@ -86,6 +86,10 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
   real Documents folder:** test cores pass `mirror_dir`, the daemon tests set
   `LTC_MIRROR_DIR`, and `mirror::root` refuses Documents in test builds.
 
+- `ltc tui` (`crates/ltc/src/tui/`): `app.rs` is pure state (keys/events in, `Action`s out),
+  `view.rs` draws (ratatui `TestBackend` tests), `mod.rs` runs actions on the core.
+- `ltc` checks command names/params before connecting (`check_offline`): a typo must never
+  autostart a core on the default socket (that creates the real data folder).
 - Dispatch order in `core.rs` matters: exact names go before prefix arms
   (`every_method_reaches_a_handler` checks it).
 

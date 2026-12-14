@@ -14,6 +14,7 @@ mod output;
 mod record;
 mod service;
 mod skill;
+mod tui;
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +43,8 @@ struct Cli {
 enum Cmd {
     /// Is the core running, and what is it doing.
     Status,
+    /// Interactive terminal UI: meetings, recording room, transcripts, models.
+    Tui,
     /// List meetings, newest first.
     Ls {
         #[arg(long)]
@@ -152,7 +155,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ModelsCmd {
-    /// Installed models.
+    /// Every model, installed ones first.
     Ls,
     /// Backend, acceleration and the recommended model.
     Status,
@@ -296,9 +299,31 @@ async fn run(command: Cmd, json_out: bool, start: bool) -> Result<(), CliError> 
             Ok(())
         }
         other => {
+            // Usage errors never reach (or start) the core.
+            check_offline(&other)?;
             let client = connect(start).await?;
             run_with(&client, other, json_out).await
         }
+    }
+}
+
+/// What can be checked without the core: method names and their parameters.
+fn check_offline(command: &Cmd) -> Result<(), CliError> {
+    let generated = |ns: &str, words: &[String]| -> Result<(), CliError> {
+        let mut all = vec![ns.to_string()];
+        all.extend(words.iter().cloned());
+        if let api::Generated::Call(method, args) = api::generated(&all)? {
+            api::params_from_args(&method, &args)?;
+        }
+        Ok(())
+    };
+    match command {
+        Cmd::Generated(words) => generated(&words[0], &words[1..]),
+        Cmd::Models { command: ModelsCmd::Other(w) } => generated("models", w),
+        Cmd::Settings { command: SettingsCmd::Other(w) } => generated("settings", w),
+        Cmd::Record { command: record::RecordCmd::Other(w) } => generated("record", w),
+        Cmd::Api { method: Some(m), args } => api::params_from_args(m, args).map(|_| ()),
+        _ => Ok(()),
     }
 }
 
@@ -386,7 +411,7 @@ async fn run_with(client: &Client, command: Cmd, json_out: bool) -> Result<(), C
             ModelsCmd::Download { name } => output::download(client, &name, json_out).await?,
             ModelsCmd::Use { name } => {
                 let installed = client.call("models.list", json!({})).await?;
-                let known = installed.as_array().into_iter().flatten().any(|m| m["name"] == name.as_str() || m == name.as_str());
+                let known = installed.as_array().into_iter().flatten().any(|m| m["name"] == name.as_str() && m["installed"] == true);
                 if !known {
                     return Err(CliError::Usage(format!("{name} is not installed. `ltc models ls` lists installed models; `ltc models download {name}` gets it.")));
                 }
@@ -431,6 +456,13 @@ async fn run_with(client: &Client, command: Cmd, json_out: bool) -> Result<(), C
             }
             output::print_json(&result);
         }
+        Cmd::Tui => {
+            if json_out {
+                return Err(CliError::Usage("ltc tui needs a terminal.".into()));
+            }
+            // run() takes its own connection for calls; this one was opened for us.
+            return tui::run(connect(false).await?).await;
+        }
         Cmd::Stop { force } => {
             client.call("core.shutdown", json!({ "whenIdle": !force })).await?;
         }
@@ -459,4 +491,29 @@ pub async fn generated_call(client: &Client, ns: &str, words: Vec<String>, _json
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offline(args: &[&str]) -> Result<(), CliError> {
+        let cli = Cli::try_parse_from(std::iter::once("ltc").chain(args.iter().copied())).map_err(|e| CliError::Usage(e.to_string()))?;
+        check_offline(&cli.command.unwrap())
+    }
+
+    /// Typos fail before `ltc` connects to (or starts) the core.
+    #[test]
+    fn usage_errors_are_caught_before_connecting() {
+        assert!(offline(&["nope", "x"]).is_err());
+        assert!(offline(&["gitlab", "nope"]).is_err());
+        assert!(offline(&["gitlab", "upload"]).is_err()); // needs --meeting-id
+        assert!(offline(&["gitlab", "upload", "--meeting-id", "m1", "--bogus", "1"]).is_err());
+        assert!(offline(&["models", "nope"]).is_err());
+        assert!(offline(&["record", "nope"]).is_err());
+        assert!(offline(&["api", "nope.nope"]).is_err());
+        assert!(offline(&["gitlab", "upload", "--meeting-id", "m1"]).is_ok());
+        assert!(offline(&["models", "progress", "--name", "base"]).is_ok());
+        assert!(offline(&["ls"]).is_ok());
+    }
 }

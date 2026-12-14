@@ -37,6 +37,7 @@ ltc api                             # every API method
 ltc api meetings.rename --id <id> --title "Weekly sync"
 ltc gitlab upload --meeting-id <id> --what summary   # every method: ltc <namespace> <method>
 ltc gitlab                          # a namespace's methods
+ltc tui                             # interactive: meetings, recording room, transcripts, models
 ltc models use large-v3-turbo
 ltc --skill                         # the manual for agents and scripts
 ```

@@ -56,6 +56,7 @@ JSON when piped or with `--json`; tables otherwise. Exit codes: 0 ok,
 1 the operation failed (message on stderr), 2 usage error, 3 no core.
 
 ## The whole API
+- `ltc tui` is the interactive terminal UI (for people; scripts use the commands).
 - Every method is also `ltc <namespace> <method> --param value` (kebab-case works:
   `ltc gitlab upload --meeting-id m1 --what summary`; `ltc gitlab` lists the namespace;
   `ltc models use <name>` picks the transcription model).
