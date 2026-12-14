@@ -250,7 +250,8 @@ pub fn send(req: &CalendarCreateRequest, allowed: &[String]) -> Result<String, S
 }
 
 /// EWS with NTLM through the system curl, dialling only the addresses that
-/// passed the allow-list (`--resolve`), no proxy, no redirects.
+/// passed the allow-list (`--resolve`), no proxy; no `-L`, so redirects are
+/// never followed (`--max-redirs 0` would also stop the NTLM handshake).
 fn ntlm_send(req: &CalendarCreateRequest, url: &Url, username: &str, allowed: &[String]) -> Result<String, String> {
     use std::io::Write;
     use std::process::Stdio;
@@ -270,7 +271,7 @@ fn ntlm_send(req: &CalendarCreateRequest, url: &Url, username: &str, allowed: &[
         })
         .collect();
     let mut cmd = crate::proc::command("curl");
-    cmd.args(["-sS", "-f", "--ntlm", "--noproxy", "*", "--max-redirs", "0", "-X", &req.method])
+    cmd.args(["-sS", "-f", "--ntlm", "--noproxy", "*", "-X", &req.method])
         .args(["--connect-timeout", "15", "--max-time", "60"])
         .arg("--resolve")
         .arg(format!("{}:{port}:{}", host.trim_matches(['[', ']']), pins.join(",")))
