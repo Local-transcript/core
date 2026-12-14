@@ -487,16 +487,46 @@ mod tests {
                 }
             };
             stream.set_nonblocking(false).unwrap();
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            // One HTTP request: headers, then Content-Length bytes of body.
+            let read_request = |stream: &mut std::net::TcpStream| {
+                let mut data = Vec::new();
+                let mut byte = [0u8; 1];
+                while !data.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap() == 0 {
+                        break;
+                    }
+                    data.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&data).to_string();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).unwrap();
+                head + &String::from_utf8_lossy(&body)
+            };
+            // NTLM: Type-1 → 401 with a Type-2 challenge → Type-3 on the same connection.
+            let negotiate = read_request(&mut stream);
+            let mut challenge = b"NTLMSSP\0".to_vec();
+            challenge.extend(2u32.to_le_bytes());
+            challenge.extend([0, 0, 0, 0, 48, 0, 0, 0]); // empty target name
+            challenge.extend(0x0000_8201u32.to_le_bytes()); // unicode | NTLM | always sign
+            challenge.extend([1, 2, 3, 4, 5, 6, 7, 8]); // server challenge
+            challenge.extend([0; 8]);
+            challenge.extend([0, 0, 0, 0, 48, 0, 0, 0]); // empty target info
+            let reply = format!("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM {}\r\nContent-Length: 0\r\n\r\n", STANDARD.encode(&challenge));
+            stream.write_all(reply.as_bytes()).unwrap();
+            let authenticate = read_request(&mut stream);
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n<ok>").unwrap();
-            request
+            (negotiate, authenticate)
         });
         let out = send(&ews_ntlm(format!("http://localhost:{port}/EWS/Exchange.asmx")), &["127.0.0.1/32".into(), "::1/128".into()]);
-        let request = server.join().unwrap();
-        assert!(request.contains("Authorization: NTLM "), "{request}");
-        assert!(!request.contains("p\"w"));
+        let (negotiate, authenticate) = server.join().unwrap();
+        assert!(negotiate.contains("Authorization: NTLM "), "{negotiate}");
+        assert!(authenticate.contains("Authorization: NTLM ") && authenticate.ends_with("<soap/>"), "{authenticate}");
+        assert!(!negotiate.contains("p\"w") && !authenticate.contains("p\"w"));
         assert_eq!(out.unwrap(), "<ok>");
     }
 
