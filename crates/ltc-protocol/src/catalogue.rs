@@ -123,6 +123,12 @@ pub static METHODS: &[Method] = &[
         &[p("meetingId", "string", "meeting id"), o("config", "object", "use this LlmConfig instead of the saved one")],
         "{text, keyPoints, actionItems, decisions?, openQuestions?, model, createdAt, sessionId?}",
     ),
+    m(
+        "summary.text",
+        "Summarize a given transcript without saving anything (previews).",
+        &[p("transcript", "string", "transcript Markdown"), o("title", "string", "meeting title"), o("config", "object", "LlmConfig (default: the saved one)")],
+        "{summary, keyPoints, actionItems, decisions?, openQuestions?, sessionId?}",
+    ),
     m("summary.test", "Check the AI assistant connection with a one-word prompt.", &[o("config", "object", "LlmConfig to test (default: the saved one)")], "{models}"),
     m("summary.agents", "Whether the OpenCode and Claude Code CLIs are installed (versions, models).", &[], "{opencode, claude}"),
     // --- migration from the desktop app -------------------------------------

@@ -448,6 +448,29 @@ impl Core {
                 let id = params["meetingId"].as_str().ok_or_else(|| RpcError::new(ltc_protocol::codes::INVALID_PARAMS, "meetingId is required"))?.to_string();
                 self.run_summary(id, params.get("config").cloned()).await
             }
+            "summary.text" => {
+                let title = params["title"].as_str().unwrap_or("").to_string();
+                let transcript = params["transcript"].as_str().ok_or_else(|| RpcError::new(ltc_protocol::codes::INVALID_PARAMS, "transcript is required"))?.to_string();
+                let config = match params.get("config") {
+                    Some(c) if !c.is_null() => LlmConfig::from_setting(c),
+                    _ => LlmConfig::from_setting(&self.settings_map().await["llm-config"]),
+                };
+                if let Some(p) = config.problem() {
+                    return Err(failed(format!("Set up the AI assistant first: {p}.")));
+                }
+                if let Some(where_) = config.destination() {
+                    self.log_network(&where_, &format!("Summarized \"{title}\" (preview)"), "Full transcript").await;
+                }
+                let (parsed, session) = tokio::task::spawn_blocking(move || summarize_blocking(&config, &title, &transcript))
+                    .await
+                    .map_err(|e| failed(e.to_string()))?
+                    .map_err(failed)?;
+                let mut v = json!(parsed);
+                if let Some(s) = session {
+                    v["sessionId"] = json!(s);
+                }
+                Ok(v)
+            }
             "summary.test" => {
                 let config = match params.get("config") {
                     Some(c) if !c.is_null() => LlmConfig::from_setting(c),
