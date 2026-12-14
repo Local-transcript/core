@@ -40,6 +40,7 @@ pub mod mirror;
 mod housekeeping;
 pub mod actions;
 pub mod gitlab;
+pub mod calendar_events;
 mod privacy;
 mod queue;
 mod recordings;

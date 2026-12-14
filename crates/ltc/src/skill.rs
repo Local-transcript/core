@@ -38,6 +38,9 @@ same API: anything the app can do, you can do here.
 - GitLab (setting `gitlab-config`): `ltc call gitlab.upload '{"meetingId":"…","what":"transcript"}'`
   (summary | agenda | wikiSummary), `gitlab.issues` (summary action items → issues). The core
   records the results on the meeting and in the network log.
+- Calendar (setting `calendar-config`): `calendar.draft {meetingId, item?}` shows the event an
+  action item (or the summary) becomes; `calendar.createEvent` creates it (recorded on the
+  meeting); `calendar.list {start, end}` returns the server's raw reply for a range.
 - Meeting folders: after Stop and after each transcription the core copies the meeting to
   `<Documents>/Local Transcribe/<title>-<id8>/` (setting `storage-dir` moves it, setting
   `desktop-save-to-disk` = "false" turns it off). `ltc call mirror.dir`, `mirror.meeting`.

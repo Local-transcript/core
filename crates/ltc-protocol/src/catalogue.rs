@@ -216,6 +216,32 @@ pub static METHODS: &[Method] = &[
     m("diarize.progress", "Speaker detection progress.", &[], "{…}"),
     m("diarize.cancel", "Cancel speaker detection.", &[], "null"),
     // --- calendar -----------------------------------------------------------
+    m("calendar.config", "The active (or `provider`'s) calendar config, secrets masked, and what is missing.", &[o("provider", "string", "caldav | graph | ews")], "CalendarConfig & {problem}"),
+    m(
+        "calendar.draft",
+        "The event draft for a summary action item (`item`, its line) or for the whole summary.",
+        &[p("meetingId", "string", "meeting id"), o("item", "string", "action item line")],
+        "{title, startIso, endIso, description, location, attendees?}",
+    ),
+    m(
+        "calendar.createEvent",
+        "Create an event on the configured calendar (the given draft, else the draft for `item` / the summary); recorded on the meeting.",
+        &[
+            p("meetingId", "string", "meeting id"),
+            o("draft", "object", "{title, startIso, endIso, description, location, attendees?} (local times)"),
+            o("item", "string", "the action item line it schedules"),
+            o("calendarUrl", "string", "CalDAV: another calendar of the account"),
+            o("timeZone", "string", "IANA zone for Graph (default: the system's)"),
+            o("config", "object", "CalendarConfig fields over the saved one (setting `calendar-config`)"),
+        ],
+        "{provider, record}",
+    ),
+    m(
+        "calendar.list",
+        "The calendar server's events in [start, end), as the server sent them (CalDAV multistatus / Graph JSON / EWS XML).",
+        &[p("start", "integer", "ms since the epoch"), p("end", "integer", "ms since the epoch"), o("config", "object", "CalendarConfig fields over the saved one (setting `calendar-config`)")],
+        "{provider, raw}",
+    ),
     m("calendar.test", "Check calendar credentials (creates nothing).", &[p("request", "object", "CalendarTestRequest")], "{ok, message}"),
     m("calendar.send", "Send one calendar request (create an event or list a range).", &[p("request", "object", "CalendarCreateRequest")], "{status, body}"),
     m("calendar.probe", "One discovery request against a calendar server.", &[p("request", "object", "ProbeRequest")], "ProbeResponse"),

@@ -27,6 +27,15 @@ pub struct CoreConfig {
     /// Meeting folders root, overriding setting `storage-dir` and Documents
     /// (`LTC_MIRROR_DIR`; tests and sandboxes).
     pub mirror_dir: Option<PathBuf>,
+    /// Calendar hosts/networks the core may reach. One local user: everything
+    /// (company calendars often live on intranet addresses).
+    /// `LTC_CALENDAR_ALLOWED_HOSTS` (comma-separated) restricts it.
+    pub calendar_allowed_hosts: Vec<String>,
+}
+
+/// Every address (the local, single-user default).
+pub fn all_hosts() -> Vec<String> {
+    vec!["0.0.0.0/0".into(), "::/0".into()]
 }
 
 impl CoreConfig {
@@ -40,6 +49,10 @@ impl CoreConfig {
             whisper_cli: env("WHISPER_CLI_PATH"),
             diarize_dir: env("LT_DIARIZE_DIR"),
             mirror_dir: env("LTC_MIRROR_DIR"),
+            calendar_allowed_hosts: std::env::var("LTC_CALENDAR_ALLOWED_HOSTS")
+                .ok()
+                .map(|v| v.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect())
+                .unwrap_or_else(all_hosts),
         }
     }
 }
@@ -55,6 +68,8 @@ pub struct Core {
     pub(crate) mirror_dir: Option<PathBuf>,
     /// Recordings started with live transcription (no auto-transcribe at Stop).
     pub(crate) live_recordings: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Calendar event UIDs stay distinct when created back to back.
+    pub(crate) last_event_at: std::sync::Mutex<u64>,
 }
 
 /// Methods that make the core "busy" (shutdown { whenIdle } refuses).
@@ -72,7 +87,7 @@ impl Core {
             models_dir: config.models_dir,
             whisper_cli: config.whisper_cli,
             diarize_dir: config.diarize_dir,
-            calendar_allowed_hosts: Vec::new(),
+            calendar_allowed_hosts: config.calendar_allowed_hosts.clone(),
             secret_key,
         });
         // One local user: the data folder is the user folder, no quota, admin.
@@ -91,6 +106,7 @@ impl Core {
             busy: AtomicUsize::new(0),
             mirror_dir: config.mirror_dir,
             live_recordings: Default::default(),
+            last_event_at: Default::default(),
         }))
     }
 
@@ -319,6 +335,7 @@ impl Core {
             m if m.starts_with("summary.") => ok(self.summary(m, params).await?),
             m if m.starts_with("export.") || m.starts_with("mirror.") => self.export_methods(m, params).await,
             m if m.starts_with("gitlab.") => ok(self.gitlab(m, params).await?),
+            "calendar.config" | "calendar.draft" | "calendar.createEvent" | "calendar.list" => ok(self.calendar_events(method, params).await?),
             m if m.starts_with("retention.") => ok(self.retention_methods(m, params).await?),
             "migrate.scan" | "migrate.importFiles" => {
                 let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
@@ -466,7 +483,7 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe", "migrate.scan", "migrate.importFiles",
         ];
         for m in ltc_protocol::METHODS {
-            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab."].iter().any(|p| m.name.starts_with(p));
+            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab.", "calendar."].iter().any(|p| m.name.starts_with(p));
             assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }

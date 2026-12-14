@@ -649,7 +649,7 @@ mod tests {
             String::from_utf8_lossy(&got).to_string()
         });
         let root = tempfile::tempdir().unwrap();
-        let core = Core::open(crate::core::CoreConfig { data_dir: root.path().into(), models_dir: None, whisper_cli: None, diarize_dir: None, mirror_dir: Some(std::env::temp_dir().join(format!("ltc-test-mirror-{}", std::process::id()))) }).unwrap();
+        let core = Core::open(crate::core::CoreConfig { data_dir: root.path().into(), models_dir: None, whisper_cli: None, diarize_dir: None, mirror_dir: Some(std::env::temp_dir().join(format!("ltc-test-mirror-{}", std::process::id()))), calendar_allowed_hosts: crate::core::all_hosts() }).unwrap();
         {
             let mut conn = db::open(root.path()).unwrap();
             db::put(&mut conn, "meetings", &json!({ "id": "m", "title": "Sync", "createdAt": 1, "transcriptionStatus": "completed" })).unwrap();
