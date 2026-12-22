@@ -87,6 +87,11 @@ async fn errors_are_typed_and_a_second_core_refuses_to_start() {
     let (daemon, client) = start().await;
     let err = client.call("nope.nothing", json!({})).await.unwrap_err();
     assert_eq!(err.code, ltc_protocol::codes::METHOD_NOT_FOUND);
+    // Fixed text: the desktop shell passes on the text, not the code.
+    for method in ["nope.nothing", "agent.nothing"] {
+        let err = client.call(method, json!({})).await.unwrap_err();
+        assert!(err.message.starts_with("Unknown method"), "{method}: {}", err.message);
+    }
     let err = client.call("meetings.get", json!({})).await.unwrap_err();
     assert_eq!(err.code, ltc_protocol::codes::INVALID_PARAMS);
     let err = client.call("meetings.get", json!({ "id": "missing" })).await.unwrap_err();

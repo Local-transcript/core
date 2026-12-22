@@ -114,8 +114,13 @@ against the TS output; do not raise the 24 s chunk budget (measured WER loss).
    (`live_session.rs`: segmenter + one-at-a-time queue on the live slot, committed at Stop;
    checked with a PipeWire null sink + fake whisper). ✅ host work (`host.rs`: sound-server
    log per recording → `meeting.soundServerLog`, keep-awake while recording, storage usage,
-   Thunderbird calendar scan). Open: `agent.*`
-   (the UI chat's agent runs here).
+   Thunderbird calendar scan). ✅ `agent.*`
+   (`agent/service.rs`: chats, events, one reply at a time; `agent/<name>.rs` adapters
+   behind the `Agent` trait, nothing else assumes Claude; instruction texts in
+   `agent/skills/*.md`). The agent gets no tools and no meetings; only `agent.send`
+   starts a conversation; message text never goes into arguments or logs.
+   `agent.delta.offset` counts UTF-16 code units. Tests use a fake agent only
+   (`CLAUDE_BIN`), never the real one.
 
 ## Commands
 - `cargo test --workspace` (unit + `ltcd/tests/daemon.rs`, which drives a real

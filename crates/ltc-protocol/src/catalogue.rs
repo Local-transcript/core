@@ -202,6 +202,20 @@ pub static METHODS: &[Method] = &[
         &[o("dryRun", "boolean", "only list the meetings it would touch")],
         "{meetingIds}",
     ),
+    // --- agent chat (the user's own AI agent; no meetings, no tools) ---------
+    m("agent.status", "The agents found on this computer and which one is connected. Sends nothing.", &[], "{connected: agentId | null, agents: [{id, name, found, version, usable, problem: null | not-found | too-old | error, help, helpUrl, destination, notice}]}"),
+    m("agent.connect", "Connect an agent (off by default). Messages sent afterwards go where its `notice` says.", &[o("agent", "string", "agent id (default claude-code)")], "as agent.status"),
+    m("agent.disconnect", "Disconnect the agent: a running reply stops, the chats stay.", &[], "as agent.status"),
+    m("agent.chats", "Chats with the agent, newest first.", &[], "[{id, title, createdAt, updatedAt, running}]"),
+    m("agent.chat", "One chat, with the reply text received so far.", &[p("chatId", "string", "chat id")], "{id, title, createdAt, updatedAt, running, messages: [{id, role: user | agent, text, at, state: streaming | done | stopped | failed, error}]}"),
+    m(
+        "agent.send",
+        "Send a message to the connected agent (logged as `network.request`, without the text). Answers at once; the reply arrives in `agent.delta` events and `agent.chat`. One reply at a time.",
+        &[p("text", "string", "the message"), o("chatId", "string", "continue this chat (none = a new chat)")],
+        "{chatId, messageId, replyId}",
+    ),
+    m("agent.stop", "Stop a chat's running reply.", &[p("chatId", "string", "chat id")], "{stopped}"),
+    m("agent.delete", "Delete a chat, and the agent's own copy of it if it can.", &[p("chatId", "string", "chat id")], "{deleted, agentCopyDeleted, note}"),
     // --- migration from the desktop app -------------------------------------
     m("migrate.scan", "What the desktop app (io.localtranscribe.app) left that the core can import: native recordings, settings.", &[], "{found, dataDir, configDir, recordings, settingsKeys, importedAt}"),
     m(
@@ -265,6 +279,9 @@ pub static METHODS: &[Method] = &[
 
 /// Events a subscriber can receive. Each has `type` plus the fields listed.
 pub static EVENTS: &[(&str, &str)] = &[
+    ("agent.changed", "{chatId, change: created|updated|deleted}"),
+    ("agent.delta", "{chatId, messageId, text, offset}: a piece of a reply; offset = where it starts in that message's text, in UTF-16 code units (JavaScript string indexes)"),
+    ("agent.state", "the agent.status result, after connect and disconnect"),
     ("network.request", "{at, host, why, sent}: the core went online for something the user asked (also kept in setting `network-log`)"),
     ("core.started", "{version}: sent first on every subscription"),
     ("core.stopping", "{}: the core is shutting down"),
