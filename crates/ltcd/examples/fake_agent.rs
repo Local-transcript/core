@@ -1,0 +1,189 @@
+//! A stand-in for Claude Code, for the daemon tests (`tests/agent.rs`) and for
+//! trying `agent.*` by hand. It never goes online and needs no login.
+//!
+//! Build it and point a **test** core at it through `CLAUDE_BIN`:
+//!
+//! ```sh
+//! cargo build -p ltcd -p ltc --bins --example fake_agent
+//! export LTC_SOCKET=/tmp/fake/x.sock LTC_DATA_DIR=/tmp/fake/data LTC_MIRROR_DIR=/tmp/fake/folders
+//! export CLAUDE_BIN="$PWD/target/debug/examples/fake_agent"     # .exe on Windows
+//! export FAKE_AGENT_LOG=/tmp/fake/agent.log                     # optional
+//! ./target/debug/ltcd &      # these variables are read by the core, so set them first
+//! ./target/debug/ltc agent connect
+//! ```
+//!
+//! Words in the message choose what happens (any letter case):
+//! - none: a short reply in several pieces, over about two seconds
+//! - `slow`: streams for about 60 s; also starts a child process that sleeps
+//!   (to check that stopping ends the whole process tree)
+//! - `crash`: exits with code 3 in the middle of the reply
+//! - `tools`: says at the start that it has a tool (the core must refuse it)
+//! - `garbage`: prints something that is not JSON and exits
+//!
+//! The message itself is never repeated in the reply or written anywhere.
+//!
+//! Environment (inherited from the core):
+//! - `FAKE_AGENT_OLD=1`: act as an old version without `--restricted`
+//! - `FAKE_AGENT_LOG=<file>`: one JSON line per run: `{args, cwd, pid, child}`
+
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+const OPTIONS: &[&str] = &[
+    "--restricted",
+    "--tools",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--setting-sources",
+    "--permission-mode",
+    "--permission-prompts",
+    "--no-chrome",
+    "--system-prompt",
+    "--output-format",
+    "--include-partial-messages",
+    "--verbose",
+    "--resume",
+];
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first().map(String::as_str).unwrap_or_default();
+    let old = std::env::var_os("FAKE_AGENT_OLD").is_some_and(|v| !v.is_empty() && v != "0");
+
+    // The child of a `slow` reply.
+    if first == "--fake-sleep" {
+        sleep(Duration::from_secs(90));
+        return;
+    }
+    if args.iter().any(|a| a == "-p" || a == "--print") {
+        std::process::exit(reply(&args, old));
+    }
+    log(&args, None);
+    match first {
+        "--version" | "-v" => println!("{} (Claude Code)", if old { "2.0.0" } else { "2.1.337" }),
+        "--help" | "-h" => help(old),
+        "purge" if args.len() == 3 && args[1] == "--yes" && std::path::Path::new(&args[2]).is_absolute() => {
+            println!("Purged.")
+        }
+        _ => {
+            eprintln!("fake agent: unsupported arguments");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn help(old: bool) {
+    println!("Usage: claude [options]\n\nOptions:\n  -p, --print");
+    for o in OPTIONS.iter().filter(|o| !(old && **o == "--restricted")) {
+        println!("  {o}");
+    }
+    println!("\nCommands:\n  purge [options] [path]");
+}
+
+fn log(args: &[String], child: Option<u32>) {
+    let Some(path) = std::env::var_os("FAKE_AGENT_LOG").filter(|p| !p.is_empty()) else { return };
+    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+    let line = format!("{}\n", json!({ "args": args, "cwd": cwd, "pid": std::process::id(), "child": child }));
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+    if let Err(e) = file.and_then(|mut f| f.write_all(line.as_bytes())) {
+        eprintln!("fake agent: cannot write FAKE_AGENT_LOG: {e}");
+    }
+}
+
+/// One stream-json line. A closed pipe ends the process and deliberately leaves
+/// a `slow` child behind: only a real tree kill ends that one early.
+fn emit(value: &Value) {
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "{value}").and_then(|()| out.flush()).is_err() {
+        std::process::exit(1);
+    }
+}
+
+fn delta(session: &str, index: u32, delta: Value) {
+    emit(&json!({ "type": "stream_event", "event": { "type": "content_block_delta", "index": index, "delta": delta }, "session_id": session }));
+}
+
+fn text(session: &str, piece: &str) {
+    delta(session, 1, json!({ "type": "text_delta", "text": piece }));
+}
+
+fn new_session_id() -> String {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{:08x}-{:04x}-4000-8000-{:012x}", std::process::id(), (n >> 48) as u16, (n as u64) & 0xffff_ffff_ffff)
+}
+
+fn reply(args: &[String], old: bool) -> i32 {
+    if old && args.iter().any(|a| a == "--restricted") {
+        log(args, None);
+        eprintln!("error: unknown option '--restricted'");
+        return 1;
+    }
+    let mut message = String::new();
+    let _ = std::io::stdin().read_to_string(&mut message);
+    let message = message.to_lowercase();
+    let says = |word: &str| message.contains(word);
+
+    let resumed = args.iter().position(|a| a == "--resume").and_then(|i| args.get(i + 1));
+    let session = resumed.cloned().unwrap_or_else(new_session_id);
+    let mut child: Option<Child> = says("slow").then(spawn_sleeper).flatten();
+    log(args, child.as_ref().map(Child::id));
+
+    if says("garbage") {
+        println!("this is not JSON {{{{");
+        return 0;
+    }
+    let tools: &[&str] = if says("tools") { &["Bash"] } else { &[] };
+    emit(&json!({ "type": "system", "subtype": "init", "tools": tools, "mcp_servers": [], "session_id": session }));
+    if says("tools") {
+        // Long enough to be ended by the core before it says anything.
+        sleep(Duration::from_secs(5));
+    }
+    delta(&session, 0, json!({ "type": "thinking_delta", "thinking": "FAKE-THINKING" }));
+
+    let mut full = String::new();
+    let mut say = |piece: &str| {
+        text(&session, piece);
+        full.push_str(piece);
+    };
+    if resumed.is_some() {
+        say("Continuing the same chat. ");
+    }
+    say("This is ");
+    if says("crash") {
+        sleep(Duration::from_millis(300));
+        eprintln!("fake agent: crashing as asked");
+        return 3;
+    }
+    if says("slow") {
+        let end = Instant::now() + Duration::from_secs(60);
+        say("a slow reply");
+        while Instant::now() < end {
+            sleep(Duration::from_millis(500));
+            say(", still going");
+        }
+        say(".");
+    } else {
+        for piece in ["a reply ", "from the ", "fake agent. ", "It arrives ", "in pieces."] {
+            sleep(Duration::from_millis(350));
+            say(piece);
+        }
+    }
+    if let Some(c) = child.as_mut() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    emit(&json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "text", "text": full }] }, "session_id": session }));
+    emit(&json!({ "type": "result", "subtype": "success", "is_error": false, "result": full, "session_id": session }));
+    0
+}
+
+/// A copy of this program that only sleeps. It shares stdout, as a tool's
+/// helper process would.
+fn spawn_sleeper() -> Option<Child> {
+    let exe = std::env::current_exe().ok()?;
+    Command::new(exe).arg("--fake-sleep").stdin(Stdio::null()).spawn().ok()
+}
