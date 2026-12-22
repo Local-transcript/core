@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::Serialize;
 use serde_json::Value;
 
+mod agent;
 mod asr;
 pub mod core;
 pub mod decode;
