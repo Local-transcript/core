@@ -51,11 +51,13 @@ async fn run() -> Result<(), String> {
     let listener = listener::Listener::bind(&socket).await?;
     log(format!("{} listening on {} (data: {})", ltc_core::core::VERSION, socket.display(), core.data_dir().display()));
 
+    // `notify_one` keeps the signal until the loop below waits again;
+    // `notify_waiters` would lose one that arrives between two waits.
     let shutdown = Arc::new(Notify::new());
     let stop = shutdown.clone();
     tokio::spawn(async move {
         wait_for_signal().await;
-        stop.notify_waiters();
+        stop.notify_one();
     });
 
     loop {
@@ -165,7 +167,7 @@ where
                     let _ = tx.send(Frame::error(id, &RpcError::new(codes::BUSY, SHUTDOWN_REFUSED))).await;
                 } else {
                     let _ = tx.send(Frame::result(id, Value::Null)).await;
-                    shutdown.notify_waiters();
+                    shutdown.notify_one();
                 }
             }
             _ => {

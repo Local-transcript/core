@@ -120,6 +120,26 @@ async fn shutdown_removes_the_socket() {
     }
 }
 
+/// A `core.shutdown` that lands while the core is between two waits must not be
+/// lost. It happened in about one start in seven, so try many times, and fail
+/// instead of hanging.
+#[tokio::test]
+async fn an_immediate_shutdown_is_never_lost() {
+    for attempt in 0..40 {
+        let (mut daemon, client) = start().await;
+        client.call("core.shutdown", json!({ "whenIdle": true })).await.unwrap();
+        let mut exited = None;
+        for _ in 0..500 {
+            exited = daemon.child.try_wait().unwrap();
+            if exited.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(exited.is_some_and(|s| s.success()), "attempt {attempt}: ltcd did not stop: {exited:?}");
+    }
+}
+
 fn base64_of(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
