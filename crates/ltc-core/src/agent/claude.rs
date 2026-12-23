@@ -8,8 +8,9 @@
 //! Claude Code's own files can still add an `env` block past all of this: while
 //! one is there, no reply is started ([`files`]).
 //!
-//! Omarchy's `claude` is a launcher that picks the account. The core asks it
-//! first, checks that account's folder and pins it, so both see the same one.
+//! Omarchy picks the account `claude` runs under. Where its switcher is
+//! present, the core asks it first, checks that account's folder and pins it,
+//! whatever the first `claude` program is.
 
 mod files;
 
@@ -58,6 +59,8 @@ const REFUSAL_URL: &str = "https://github.com/Local-transcript/landing/wiki/Agen
 const CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 /// Omarchy: tells the launcher which account folder to use; empty = main.
 const PINNED_HOME: &str = "OMARCHY_AGENT_CLAUDE_HOME";
+/// Omarchy: says which account folder is active.
+const SWITCHER: &str = "omarchy-agent-account-home";
 /// What Omarchy's `claude` launcher runs.
 const LAUNCHER_MARK: &[u8] = b"omarchy-agent-account-exec";
 const NO_ACCOUNT: &str = "Chat is off because it cannot tell which Claude account is in use. Omarchy's account \
@@ -119,13 +122,24 @@ struct Setup {
     company: PathBuf,
     /// Where Omarchy keeps its account list, when not under the home folder.
     state_home: Option<OsString>,
+    /// Omarchy's account switcher, when it is on the `PATH`.
+    switcher: Option<PathBuf>,
 }
 
 impl Setup {
     /// Only tests build another one.
     fn real() -> Self {
         let state_home = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty());
-        Self { env: child_env(), company: files::COMPANY_DIR.into(), state_home }
+        let env = child_env();
+        let switcher = switcher_in(&env);
+        Self { env, company: files::COMPANY_DIR.into(), state_home, switcher }
+    }
+
+    /// Does Omarchy choose the account? The switcher says so, whatever `bin`
+    /// is: a script of the user can stand in front of the launcher. A launcher
+    /// without a switcher counts too, and is then refused.
+    fn switched(&self, bin: &Path) -> bool {
+        self.switcher.is_some() || is_launcher(bin)
     }
 
     fn var(&self, wanted: &str) -> Option<&OsString> {
@@ -145,7 +159,7 @@ impl Setup {
     /// user wins over Omarchy's choice, as it does in the launcher itself.
     fn account(&self, bin: &Path) -> Result<Account, files::Blocked> {
         let folder = self.folder();
-        if !folder.as_os_str().is_empty() || !is_launcher(bin) {
+        if !folder.as_os_str().is_empty() || !self.switched(bin) {
             return Ok(Account { folder, id: None });
         }
         self.selected().ok_or_else(|| files::Blocked { problem: files::SETTINGS, help: NO_ACCOUNT.into() })
@@ -157,7 +171,7 @@ impl Setup {
         if let Some(dir) = &self.state_home {
             env.insert("XDG_STATE_HOME".into(), dir.clone());
         }
-        let out = quick(Path::new("omarchy-agent-account-home"), env, &["claude"], CHECK_LIMIT).filter(|o| o.success)?;
+        let out = quick(self.switcher.as_deref()?, env, &["claude"], CHECK_LIMIT).filter(|o| o.success)?;
         let folder = PathBuf::from(out.stdout.strip_suffix('\n').unwrap_or(&out.stdout));
         let usable = folder.as_os_str().is_empty() || (folder.is_absolute() && !out.stdout.trim_end().contains('\n'));
         if !usable {
@@ -197,7 +211,7 @@ impl Setup {
                 env.insert(CONFIG_DIR.into(), account.folder.clone().into());
             }
         }
-        if is_launcher(bin) {
+        if self.switched(bin) {
             env.insert(PINNED_HOME.into(), account.folder.clone().into());
         }
         env
@@ -206,6 +220,10 @@ impl Setup {
     fn blocked(&self, env: &BTreeMap<OsString, OsString>) -> Option<files::Blocked> {
         files::check(env, &self.company)
     }
+}
+
+fn switcher_in(env: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
+    std::env::split_paths(env.get(OsStr::new("PATH"))?).map(|dir| dir.join(SWITCHER)).find(|p| p.is_file())
 }
 
 /// A short script that hands over to Omarchy's account launcher.
@@ -1128,7 +1146,8 @@ mod tests {
             for home in ["HOME", "USERPROFILE"] {
                 env.insert(home.into(), dir.join("home").into());
             }
-            Setup { env, company: dir.join("company"), state_home: Some(dir.join("state").into()) }
+            // No switcher: tests that want one name their stand-in.
+            Setup { env, company: dir.join("company"), state_home: Some(dir.join("state").into()), switcher: None }
         }
 
         /// A fake `claude`: a shell script in its own temp folder.
@@ -1394,6 +1413,8 @@ mod tests {
             let mut path = fake.dir.path().join("bin").into_os_string();
             path.push(":/usr/bin:/bin");
             setup.env.insert("PATH".into(), path);
+            setup.switcher = switcher_in(&setup.env);
+            assert_eq!(setup.switcher, Some(fake.dir.path().join("bin").join(SWITCHER)));
             setup
         }
 
@@ -1489,20 +1510,46 @@ mod tests {
                 fake.write("state/omarchy/agents/accounts/claude.json", list);
                 refused(&fake, &setup, list);
             }
-            std::fs::remove_file(fake.dir.path().join("bin").join("omarchy-agent-account-home")).unwrap();
-            let mut without = omarchy_setup(&fake);
+            std::fs::remove_file(fake.dir.path().join("bin").join(SWITCHER)).unwrap();
+            let mut without = fake.setup();
             without.env.insert("PATH".into(), fake.dir.path().join("bin").into());
+            without.switcher = switcher_in(&without.env);
             refused(&fake, &without, "missing");
         }
 
         #[test]
-        fn without_the_launcher_or_with_an_own_folder_the_switcher_is_not_asked() {
+        fn a_program_in_front_of_the_launcher_does_not_hide_the_account() {
+            // A script of the user, and the real program: neither names the launcher.
+            let fake = omarchy("echo \"$(dirname \"$0\")/../second\"");
+            let script = std::fs::read_to_string(&fake.bin).unwrap();
+            std::fs::write(&fake.bin, script.replace("omarchy-agent-account-exec", "something-else")).unwrap();
+            assert!(!is_launcher(&fake.bin));
+            fake.write("second/.claude.json", r#"{"env":{"A":"1"}}"#);
+            accounts(&fake, "second");
+            let setup = omarchy_setup(&fake);
+            let folder = fake.dir.path().join("bin").join("..").join("second");
+
+            let d = detect_at(Some(fake.bin.clone()), &setup);
+            assert_eq!((d.usable, d.problem), (false, Some(files::SETTINGS)), "{d:?}");
+            assert_eq!(reply(&fake, &setup).1, End::Failed(d.help.unwrap()));
+            assert!(!fake.read("starts").lines().any(|s| s.starts_with("-p")), "nothing sent");
+
+            fake.write("second/.claude.json", "{}");
+            let (account, end) = reply(&fake, &setup);
+            assert_eq!((&account.folder, account.id.as_deref(), end), (&folder, Some("second"), End::Done));
+            let pinned = format!("|{}|{}", folder.display(), folder.display());
+            assert!(fake.read("starts").lines().any(|s| s.starts_with("-p") && s.ends_with(&pinned)));
+            // An older chat, from the main folder, is another account's.
+            assert!(!account.same(&Account { folder: PathBuf::new(), id: None }));
+        }
+
+        #[test]
+        fn without_omarchy_or_with_an_own_folder_the_switcher_is_not_asked() {
             let plain = Fake::new("exit 0");
-            switcher(&plain, "exit 1");
-            let account = omarchy_setup(&plain).account(&plain.bin).ok().unwrap();
+            let setup = plain.setup();
+            let account = setup.account(&plain.bin).ok().unwrap();
             assert_eq!(account, Account { folder: PathBuf::new(), id: None });
-            assert!(!omarchy_setup(&plain).env_for(&plain.bin, &account).contains_key(OsStr::new(PINNED_HOME)));
-            assert!(!plain.dir.path().join("asked").exists());
+            assert!(!setup.env_for(&plain.bin, &account).contains_key(OsStr::new(PINNED_HOME)));
 
             let fake = omarchy("exit 1");
             let mut setup = omarchy_setup(&fake);

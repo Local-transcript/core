@@ -1062,6 +1062,41 @@ async fn the_active_account_is_checked_and_no_answer_refuses() {
     assert!(core.runs().last().unwrap()["env"].to_string().contains("CLAUDE_CONFIG_DIR"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn an_own_script_in_front_of_the_launcher_hides_no_account() {
+    let mut core = omarchy();
+    // Nothing in it names the launcher.
+    script(&core.claude_bin, &format!("exec '{}' \"$@\"", fake_agent().display()));
+    let second = core.path("second").display().to_string();
+    write(&core, "second/keep", "");
+    let client = core.start().await;
+    call(&client, "agent.connect", json!({})).await;
+    let (older, reply) = send(&client, None, "hello").await;
+    assert_eq!(finished(&client, &older, &reply).await["state"], "done");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A second account becomes active, with a risky setting.
+    use_account(&core, "second", &second);
+    write(&core, "second/.claude.json", &block());
+    let log = network_log(&client).await;
+    let why = blocked_help(&client, &core, "second/.claude.json", "`env`", "blocked-settings", json!("claude-code")).await;
+    assert_eq!(refused(&client, "agent.send", json!({ "text": "hello" })).await, why);
+    assert_eq!(refused(&client, "agent.send", json!({ "text": "hello", "chatId": older })).await, why);
+    assert_eq!(core.prompts().len(), 1, "nothing sent");
+    assert_eq!(network_log(&client).await, log, "no network entry");
+
+    // Without the setting: the older chat is another account's, a new one is pinned.
+    std::fs::remove_file(core.path("second/.claude.json")).unwrap();
+    let refusal = refused(&client, "agent.send", json!({ "text": "hello", "chatId": older })).await;
+    assert!(refusal.starts_with("This chat was started with another Claude account"), "{refusal}");
+    assert_eq!(core.prompts().len(), 1, "nothing sent");
+    let (chat, reply) = send(&client, None, "hello").await;
+    assert_eq!(finished(&client, &chat, &reply).await["state"], "done");
+    let env = core.prompts()[1]["env"].to_string();
+    assert!(env.contains("CLAUDE_CONFIG_DIR") && env.contains("OMARCHY_AGENT_CLAUDE_HOME"), "{env}");
+}
+
 #[tokio::test]
 async fn an_empty_env_block_changes_nothing() {
     let mut core = core_with(true);

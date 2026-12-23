@@ -117,19 +117,23 @@ macOS management profile, cannot be checked, and neither can a block written in
 the moment between the check and the start. A reply that uses anything besides
 text is stopped and marked as failed.
 
-**More than one Claude account (Omarchy).** When `claude` is Omarchy's launcher,
-the core asks Omarchy's switcher (`omarchy-agent-account-home claude`) which
+**More than one Claude account (Omarchy).** When Omarchy's switcher
+(`omarchy-agent-account-home`) is on the core's `PATH`, the core asks it which
 account is active, checks that account's folder and starts Claude Code with
-exactly that one. From Omarchy's account list it uses only the name of the
-active account. If the switcher gives no usable answer, chat is refused. A
-`CLAUDE_CONFIG_DIR` that you set yourself wins over the switcher. The core finds
-the launcher as `claude` on its own `PATH` (or through `CLAUDE_BIN`); a core
-that finds the real program first uses the main folder.
+exactly that one. This holds whatever `claude` is: Omarchy's launcher, the real
+program, your own script or `CLAUDE_BIN`. From Omarchy's account list it uses
+only the name of the active account. If the switcher gives no usable answer,
+chat is refused. A `CLAUDE_CONFIG_DIR` that you set yourself wins over the
+switcher. A script of yours that itself sets another folder or another server
+is your own program, and the core cannot see that.
 
 A chat belongs to the account it was started with. Sending in it while another
 account is active is refused; switch back, or start a new chat. Deleting it
 removes Claude Code's copy from that account's folder. Chats made before this
-was added count as the main folder's (or your `CLAUDE_CONFIG_DIR`'s).
+was added count as the main folder's (or your `CLAUDE_CONFIG_DIR`'s). Accounts
+are told apart by folder or by their name in Omarchy's switcher, not by who is
+signed in: signing in as someone else in the same folder, or giving a new
+account the name of a removed one, is not noticed.
 
 ## Layout
 
