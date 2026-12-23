@@ -161,7 +161,7 @@ impl Gate {
                 }),
             };
             let after = looks.rev();
-            out.rev = (after != before).then_some(after);
+            out.rev = after.filter(|_| before.is_some() && after != before);
             match done {
                 Ok(data) => Ok(data),
                 Err(Fail::Refused(Refusal::Shape(_))) => return out,

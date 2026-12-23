@@ -59,12 +59,12 @@ impl Core {
             "look.set" => {
                 let partial = flag(&params, "partial", true)?;
                 let changes = params["changes"].clone();
-                let (before, done) = self.on_looks(move |l| Ok((l.rev(), l.set(&changes, partial, None)?))).await?;
+                let (before, done) = self.on_looks(move |l| Ok((l.rev().unwrap_or(0), l.set(&changes, partial, None)?))).await?;
                 Ok(self.changed(before, &done))
             }
             "look.use" => {
                 let id = str_param(&params, "id")?;
-                let (before, (done, _)) = self.on_looks(move |l| Ok((l.rev(), l.use_look(&id, None)?))).await?;
+                let (before, (done, _)) = self.on_looks(move |l| Ok((l.rev().unwrap_or(0), l.use_look(&id, None)?))).await?;
                 Ok(self.changed(before, &done))
             }
             "look.undo" => {
@@ -72,7 +72,7 @@ impl Core {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(v.as_u64().ok_or_else(|| invalid("change must be a whole number"))?),
                 };
-                let (before, done) = self.on_looks(move |l| Ok((l.rev(), l.undo(only)?))).await?;
+                let (before, done) = self.on_looks(move |l| Ok((l.rev().unwrap_or(0), l.undo(only)?))).await?;
                 Ok(self.changed(before, &done))
             }
             "look.save" => {

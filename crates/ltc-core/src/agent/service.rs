@@ -729,6 +729,10 @@ mod tests {
         /// What the next replies ask of the app.
         calls: Mutex<Vec<Call>>,
         reactions: Mutex<Vec<Reaction>>,
+        /// The chat file to read after each call, and the lines found in it:
+        /// what a core killed at that moment would leave.
+        stored: Mutex<Option<PathBuf>>,
+        lines_stored: Mutex<Vec<usize>>,
     }
 
     fn account(folder: &str) -> Account {
@@ -771,6 +775,10 @@ mod tests {
             for call in std::mem::take(&mut *lock(&self.calls)) {
                 let reaction = act(call);
                 lock(&self.reactions).push(reaction.clone());
+                if let Some(data) = lock(&self.stored).as_ref() {
+                    let lines = load_all(data).iter().flat_map(|c| &c.messages).map(|m| m.actions.len()).sum();
+                    lock(&self.lines_stored).push(lines);
+                }
                 match reaction {
                     Reaction::Answer { .. } => {}
                     Reaction::NotOurs => return End::Failed("not ours".into()),
@@ -898,6 +906,20 @@ mod tests {
         // An acceptance of an older notice does not count.
         call(&core, "settings.set", json!({ "key": LOOK_SWITCH, "value": { "on": true, "notice": 0 } })).await.unwrap();
         assert!(call(&core, "agent.status", json!({})).await.unwrap()["switches"]["look"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_line_is_stored_at_once_so_a_killed_core_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (core, fake) = with_fake(root.path());
+        call(&core, "agent.connect", json!({})).await.unwrap();
+        allow(&core).await;
+        *lock(&fake.stored) = Some(core.ctx.user_dir.clone());
+        let set = |corners: u64| Call::Set { changes: json!({ "corners": corners }), partial: true };
+        lock(&fake.calls).extend([set(8), set(9)]);
+        let sent = call(&core, "agent.send", json!({ "text": "rounder", "can": ["look"] })).await.unwrap();
+        finished(&core, &sent["chatId"]).await;
+        assert_eq!(*lock(&fake.lines_stored), [1, 2]);
     }
 
     #[tokio::test]

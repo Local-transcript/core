@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -23,6 +24,9 @@ const LAST_ID: &str = "last-own";
 const LAST_NAME: &str = "Your last look";
 
 static LOCK: Mutex<()> = Mutex::new(());
+
+const CANNOT_READ: &str = "The saved looks cannot be read right now, so nothing was changed. Try again in a moment.";
+const CANNOT_WRITE: &str = "The look could not be saved. Check that the disk has free space, then try again.";
 
 /// The chat line of an action that changed the look.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,6 +74,46 @@ struct File {
     /// The last look the user set by hand, or had before the agent's first
     /// change. Not part of the history, so nothing pushes it out.
     last_own: Option<Value>,
+}
+
+/// A damaged file read piece by piece: what does not fit is left out.
+fn salvaged(bytes: &[u8]) -> File {
+    fn each<T: DeserializeOwned>(list: &Value) -> Vec<T> {
+        list.as_array().into_iter().flatten().filter_map(|entry| T::deserialize(entry).ok()).collect()
+    }
+    let file: Value = serde_json::from_slice(bytes).unwrap_or_default();
+    File {
+        rev: file["rev"].as_u64().unwrap_or(0),
+        current: Current::deserialize(&file["current"]).ok(),
+        history: each(&file["history"]),
+        undone: each(&file["undone"]),
+        own: each(&file["own"]),
+        last_own: Some(file["last_own"].clone()).filter(Value::is_object),
+    }
+}
+
+/// The file's bytes. `None` = there is no file, which alone means "no looks
+/// yet": on any other error nothing may be written over it.
+fn read(path: &Path) -> Result<Option<Vec<u8>>, Fail> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => {
+            eprintln!("ltcd: could not read {}: {e}", path.display());
+            Err(Fail::Io(CANNOT_READ.into()))
+        }
+    }
+}
+
+/// Move a damaged file to a name no earlier kept copy has.
+fn keep_aside(path: &Path) -> std::io::Result<()> {
+    let mut kept = path.with_extension("json.unreadable");
+    let mut n = 1;
+    while kept.try_exists()? {
+        n += 1;
+        kept = path.with_extension(format!("json.unreadable-{n}"));
+    }
+    std::fs::rename(path, kept)
 }
 
 #[derive(Debug)]
@@ -121,25 +165,40 @@ fn path(dir: &Path) -> std::path::PathBuf {
 impl Looks {
     /// The stored looks. The first call converts the older `appearance`
     /// setting and stores it; later writes to that setting change nothing.
-    fn load(&self) -> File {
-        let mut file: File = std::fs::read(path(&self.dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    fn load(&self) -> Result<File, Fail> {
+        let mut file = match read(&path(&self.dir))? {
+            Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| salvaged(&bytes)),
+            None => File::default(),
+        };
         if file.current.is_none() {
             file.current = Some(self.converted());
             if let Err(e) = self.store(&mut file) {
                 eprintln!("ltcd: {}", e.sentence());
             }
         }
-        file
+        Ok(file)
+    }
+
+    /// For reading only: the standard look while the file cannot be read.
+    fn load_or_standard(&self) -> File {
+        self.load().unwrap_or_else(|_| File {
+            current: Some(Current { look: super::standard(), name: None, id: None, agent: false }),
+            ..File::default()
+        })
     }
 
     fn store(&self, file: &mut File) -> Result<(), Fail> {
         let path = path(&self.dir);
+        let failed = |e: String| {
+            eprintln!("ltcd: {e}");
+            Fail::Io(CANNOT_WRITE.into())
+        };
         // A damaged file is kept aside, not overwritten.
-        if std::fs::read(&path).is_ok_and(|b| serde_json::from_slice::<File>(&b).is_err()) {
-            let _ = std::fs::rename(&path, path.with_extension("json.unreadable"));
+        if read(&path)?.is_some_and(|b| serde_json::from_slice::<File>(&b).is_err()) {
+            keep_aside(&path).map_err(|e| failed(format!("Could not keep the damaged {}: {e}", path.display())))?;
         }
         let bytes = serde_json::to_vec(file).map_err(|e| Fail::Io(format!("Could not encode the look: {e}")))?;
-        write_atomic(&path, &bytes, Some(0o600)).map_err(Fail::Io)
+        write_atomic(&path, &bytes, Some(0o600)).map_err(failed)
     }
 
     fn converted(&self) -> Current {
@@ -184,20 +243,21 @@ impl Looks {
         out
     }
 
-    pub fn rev(&self) -> u64 {
+    /// `None` while the file cannot be read.
+    pub fn rev(&self) -> Option<u64> {
         let _guard = lock(&LOCK);
-        self.load().rev
+        self.load().ok().map(|file| file.rev)
     }
 
     pub fn get(&self) -> Value {
         let _guard = lock(&LOCK);
-        self.view(&self.load())
+        self.view(&self.load_or_standard())
     }
 
     /// The change Undo would take back, and those already undone.
     pub fn marks(&self) -> (Option<u64>, Vec<u64>) {
         let _guard = lock(&LOCK);
-        let file = self.load();
+        let file = self.load_or_standard();
         (file.history.last().map(|e| e.change), file.undone)
     }
 
@@ -235,7 +295,7 @@ impl Looks {
     /// `changes` over the look in use (`partial`) or over the standard one.
     pub fn set(&self, changes: &Value, partial: bool, line: Option<Line>) -> Result<Done, Fail> {
         let _guard = lock(&LOCK);
-        let mut file = self.load();
+        let mut file = self.load()?;
         let current = self.current(&file);
         let base = match (partial, Self::shown(&current)) {
             (false, _) => super::standard(),
@@ -263,7 +323,7 @@ impl Looks {
 
     pub fn list(&self) -> Value {
         let _guard = lock(&LOCK);
-        let file = self.load();
+        let file = self.load_or_standard();
         let active = Self::shown(&self.current(&file)).0;
         Value::Array(
             Self::all(&file)
@@ -277,7 +337,7 @@ impl Looks {
     /// A look from the list: never refused for readability.
     pub fn use_look(&self, id: &str, line: Option<Line>) -> Result<(Done, String), Fail> {
         let _guard = lock(&LOCK);
-        let mut file = self.load();
+        let mut file = self.load()?;
         let (id, name, _, look) = Self::all(&file)
             .into_iter()
             .find(|l| l.0 == id)
@@ -290,7 +350,7 @@ impl Looks {
     /// change came in between.
     pub fn undo(&self, only: Option<u64>) -> Result<Done, Fail> {
         let _guard = lock(&LOCK);
-        let mut file = self.load();
+        let mut file = self.load()?;
         let Some(top) = file.history.last() else { return Err(Fail::No("There is nothing to undo.".into())) };
         if only.is_some_and(|c| c != top.change) {
             return Err(Fail::No("The look was changed again since, so this cannot be undone.".into()));
@@ -332,7 +392,7 @@ impl Looks {
     /// Save the look on screen. Answers `{id, name, rev}`.
     pub fn save(&self, name: &str, replace: bool) -> Result<Value, Fail> {
         let _guard = lock(&LOCK);
-        let mut file = self.load();
+        let mut file = self.load()?;
         let (name, same) = Self::name(&file, name, None)?;
         let mut current = self.current(&file);
         let id = match same {
@@ -362,7 +422,7 @@ impl Looks {
 
     pub fn rename(&self, id: &str, name: &str) -> Result<Value, Fail> {
         let _guard = lock(&LOCK);
-        let mut file = self.load();
+        let mut file = self.load()?;
         let i = Self::own(&file, id)?;
         let (name, same) = Self::name(&file, name, Some(id))?;
         if same.is_some() {
@@ -379,7 +439,7 @@ impl Looks {
 
     pub fn delete(&self, id: &str) -> Result<Value, Fail> {
         let _guard = lock(&LOCK);
-        let mut file = self.load();
+        let mut file = self.load()?;
         let i = Self::own(&file, id)?;
         file.own.remove(i);
         if let Some(c) = file.current.as_mut().filter(|c| c.id.as_deref() == Some(id)) {
@@ -559,6 +619,81 @@ mod tests {
         assert_eq!(l.save("\u{2003}Do\u{a0}\u{a0}mu ", false).unwrap()["name"], "Do mu");
         assert!(l.save("do MU", false).is_err());
         assert!(l.save("Zażółć 🎨", false).is_ok());
+    }
+
+    fn kept_names(l: &Looks) -> Vec<Value> {
+        l.list().as_array().unwrap().iter().filter(|e| e["readyMade"] == false && e["id"] != LAST_ID).map(|e| e["name"].clone()).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_for_a_moment_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let l = looks(dir.path());
+        l.set(&json!({ "corners": 7 }), true, None).unwrap();
+        let id = l.save("Mine", false).unwrap()["id"].as_str().unwrap().to_string();
+        l.set(&json!({ "corners": 9 }), true, None).unwrap();
+        crate::settings::set(dir.path(), &l.key, "appearance", json!(r##"{"accent":"#2f6bff"}"##)).unwrap();
+        let before = std::fs::read(path(dir.path())).unwrap();
+        let mode = |m| std::fs::set_permissions(path(dir.path()), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        assert_eq!(l.get()["look"], super::super::standard());
+        assert_eq!(l.list().as_array().unwrap().len(), 5, "ready-made looks only");
+        assert_eq!(l.marks(), (None, vec![]));
+        let refusals = [
+            l.set(&json!({ "corners": 3 }), true, None).map(|_| ()),
+            l.set(&json!({}), false, None).map(|_| ()),
+            l.use_look("night", None).map(|_| ()),
+            l.undo(None).map(|_| ()),
+            l.save("Other", false).map(|_| ()),
+            l.rename(&id, "Other").map(|_| ()),
+            l.delete(&id).map(|_| ()),
+        ];
+        for refusal in refusals {
+            assert_eq!(refusal.unwrap_err().sentence(), CANNOT_READ);
+        }
+        mode(0o600);
+        assert_eq!(std::fs::read(path(dir.path())).unwrap(), before, "nothing was written");
+        assert_eq!((corners(&l), kept_names(&l)), (json!(9), vec![json!("Mine")]));
+        l.undo(None).unwrap();
+        assert_eq!(corners(&l), 7);
+    }
+
+    #[test]
+    fn every_damaged_file_is_kept_and_one_bad_entry_drops_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = looks(dir.path());
+        l.set(&json!({ "corners": 7 }), true, None).unwrap();
+        l.save("First", false).unwrap();
+        l.save("Second", false).unwrap();
+        let mut file: Value = serde_json::from_slice(&std::fs::read(path(dir.path())).unwrap()).unwrap();
+        file["own"].as_array_mut().unwrap().insert(1, json!({ "id": 5 }));
+        let damaged = file.to_string();
+        std::fs::write(path(dir.path()), &damaged).unwrap();
+        assert_eq!((corners(&l), kept_names(&l)), (json!(7), vec![json!("First"), json!("Second")]));
+        l.set(&json!({ "corners": 2 }), true, None).unwrap();
+        assert_eq!(kept_names(&l), vec![json!("First"), json!("Second")]);
+        std::fs::write(path(dir.path()), "{").unwrap();
+        l.set(&json!({ "corners": 3 }), true, None).unwrap();
+        let kept = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!((kept("look.json.unreadable"), kept("look.json.unreadable-2")), (damaged, "{".to_string()));
+    }
+
+    /// A folder that takes no new file stands in for a full disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_is_told_without_a_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let l = looks(dir.path());
+        l.set(&json!({ "corners": 7 }), true, None).unwrap();
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let failed = l.set(&json!({ "corners": 3 }), true, None);
+        mode(0o700);
+        assert_eq!(failed.unwrap_err().sentence(), CANNOT_WRITE);
+        assert_eq!(corners(&l), 7);
     }
 
     #[test]
