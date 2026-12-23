@@ -1,0 +1,304 @@
+//! What an agent's [`Call`] does, for any agent: the same checked store the app
+//! uses, the limits of one reply and the words of the chat's lines.
+//!
+//! Two kinds of "no": a call that does not fit ends the reply and nothing runs;
+//! a call that fits but cannot be done answers why, changes nothing and lets the
+//! reply go on, up to three times.
+use serde_json::{json, Value};
+
+use super::{Call, Reaction};
+use crate::look::store::{Fail, Line, Looks};
+use crate::look::Refusal;
+
+/// Per reply.
+const MAX_ACTIONS: u32 = 10;
+const MAX_CHANGES: u32 = 5;
+const MAX_SAVES: u32 = 1;
+const MAX_REFUSALS: u32 = 3;
+/// How many words a line names before "and N more".
+const WORDS: usize = 4;
+
+const TOO_MANY: &str = "The reply was stopped: one reply can do at most 10 actions, of these at most 5 look changes and 1 saved look.";
+const TOO_MANY_REFUSALS: &str = "The reply was stopped after 3 actions that could not be done.";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Status {
+    Done,
+    Refused,
+    Off,
+    Failed,
+}
+
+/// What the chat shows about a call.
+#[derive(Debug, PartialEq)]
+pub(super) struct Note {
+    pub name: &'static str,
+    pub status: Status,
+    pub text: String,
+    /// The number of the look change, for Undo.
+    pub change: Option<u64>,
+}
+
+pub(super) struct Outcome {
+    pub reaction: Reaction,
+    pub note: Option<Note>,
+    /// Something was stored: the look's new `rev`.
+    pub rev: Option<u64>,
+    /// Earlier lines whose Undo may have moved.
+    pub touched: Vec<Line>,
+}
+
+/// The count of one reply.
+#[derive(Default)]
+pub(super) struct Gate {
+    actions: u32,
+    changes: u32,
+    saves: u32,
+    refusals: u32,
+}
+
+fn changed(words: &[&str]) -> String {
+    let mut text = format!("Look changed: {}", words.iter().take(WORDS).copied().collect::<Vec<_>>().join(", "));
+    if words.len() > WORDS {
+        text.push_str(&format!(" and {} more", words.len() - WORDS));
+    }
+    text
+}
+
+impl Gate {
+    /// `allowed` = the user allows look changes, asked right now. `line` is the
+    /// chat line a change belongs to.
+    pub fn run(&mut self, looks: &Looks, call: Call, allowed: bool, line: Line) -> Outcome {
+        let (name, not) = match &call {
+            Call::LookGet => ("get", "Look not read"),
+            Call::LookList => ("list", "Look not read"),
+            Call::LookSet { .. } => ("set", "Look not changed"),
+            Call::LookUse { .. } => ("use", "Look not changed"),
+            Call::LookSave { .. } => ("save", "Look not saved"),
+        };
+        let mut out = Outcome { reaction: Reaction::NotOurs, note: None, rev: None, touched: Vec::new() };
+        self.actions += 1;
+        let over = self.actions > MAX_ACTIONS
+            || (matches!(name, "set" | "use") && self.changes >= MAX_CHANGES)
+            || (name == "save" && self.saves >= MAX_SAVES);
+        if over {
+            out.reaction = Reaction::Stop(TOO_MANY.into());
+            return out;
+        }
+        let note = |status, text, change| Some(Note { name, status, text, change });
+        let done = if !allowed {
+            out.note = note(Status::Off, format!("{not}: look changes are not allowed."), None);
+            Err(json!({ "error": "off", "reason": "The user has not allowed look changes. Nothing was read or changed." }))
+        } else {
+            let before = looks.rev();
+            let done: Result<Value, Fail> = match call {
+                Call::LookGet => Ok(looks.get()),
+                Call::LookList => Ok(looks.list()),
+                Call::LookSet { changes, partial } => looks.set(&changes, partial, Some(line)).map(|done| self.look(&mut out, name, done)),
+                Call::LookUse { id } => looks.use_look(&id, Some(line)).map(|(done, _)| self.look(&mut out, name, done)),
+                Call::LookSave { name: wanted } => looks.save(&wanted, false).map(|saved| {
+                    self.saves += 1;
+                    let text = format!("Look saved as \"{}\".", saved["name"].as_str().unwrap_or_default());
+                    out.note = note(Status::Done, text, None);
+                    json!({ "ok": true, "id": saved["id"], "name": saved["name"] })
+                }),
+            };
+            let after = looks.rev();
+            out.rev = (after != before).then_some(after);
+            match done {
+                Ok(data) => Ok(data),
+                Err(Fail::Refused(Refusal::Shape(_))) => return out,
+                Err(Fail::Refused(why)) => {
+                    out.note = note(Status::Refused, why.sentence(), None);
+                    Err(why.data())
+                }
+                Err(Fail::No(why)) => {
+                    out.note = note(Status::Refused, format!("{not}. {why}"), None);
+                    Err(json!({ "error": "refused", "reason": why }))
+                }
+                Err(Fail::Io(why)) => {
+                    out.note = note(Status::Failed, format!("{not}. {why}"), None);
+                    Err(json!({ "error": "failed", "reason": why }))
+                }
+            }
+        };
+        out.reaction = match done {
+            Ok(data) => Reaction::Answer { data, refused: false },
+            Err(data) => {
+                self.refusals += 1;
+                if self.refusals >= MAX_REFUSALS {
+                    Reaction::Stop(TOO_MANY_REFUSALS.into())
+                } else {
+                    Reaction::Answer { data, refused: true }
+                }
+            }
+        };
+        out
+    }
+
+    /// A set or use that went through.
+    fn look(&mut self, out: &mut Outcome, name: &'static str, done: crate::look::store::Done) -> Value {
+        if !done.changed.is_empty() {
+            self.changes += 1;
+            out.note = Some(Note { name, status: Status::Done, text: changed(&done.changed), change: done.change });
+        }
+        out.touched = done.touched;
+        json!({ "ok": true, "changed": done.changed })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Reply {
+        _dir: tempfile::TempDir,
+        looks: Looks,
+        gate: Gate,
+    }
+
+    impl Reply {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let looks = Looks { dir: dir.path().to_path_buf(), key: [1; 32] };
+            Self { _dir: dir, looks, gate: Gate::default() }
+        }
+
+        fn run_as(&mut self, call: Call, allowed: bool) -> Outcome {
+            let line = Line { chat_id: "c".into(), message_id: "m".into(), action_id: "a".into() };
+            self.gate.run(&self.looks, call, allowed, line)
+        }
+
+        fn run(&mut self, call: Call) -> Outcome {
+            self.run_as(call, true)
+        }
+
+        fn look(&self) -> Value {
+            self.looks.get()["look"].clone()
+        }
+    }
+
+    fn set(changes: Value) -> Call {
+        Call::LookSet { changes, partial: true }
+    }
+
+    fn save(name: &str) -> Call {
+        Call::LookSave { name: name.into() }
+    }
+
+    fn refused(out: &Outcome) -> bool {
+        matches!(out.reaction, Reaction::Answer { refused: true, .. })
+    }
+
+    fn text(out: &Outcome) -> &str {
+        &out.note.as_ref().expect("a line").text
+    }
+
+    #[test]
+    fn a_change_is_made_and_named_from_what_really_changed() {
+        let mut reply = Reply::new();
+        let out = reply.run(set(json!({ "base": "dark", "corners": 8, "frame": 2 })));
+        assert_eq!(text(&out), "Look changed: dark, corners");
+        let note = out.note.unwrap();
+        assert_eq!((note.name, note.status), ("set", Status::Done));
+        assert_eq!((out.rev, note.change), (note.change, out.rev));
+        assert!(matches!(out.reaction, Reaction::Answer { refused: false, .. }));
+        // Nothing changes: an answer, no line, nothing stored.
+        let same = reply.run(set(json!({ "corners": 8 })));
+        assert!(same.note.is_none() && same.rev.is_none() && !refused(&same));
+        assert_eq!(changed(&["dark", "colours", "corners", "shadow", "dots", "fonts"]), "Look changed: dark, colours, corners, shadow and 2 more");
+        // Using and saving, and reading without a line.
+        assert_eq!(text(&reply.run(save("Company"))), "Look saved as \"Company\".");
+        assert!(text(&reply.run(Call::LookUse { id: "standard".into() })).starts_with("Look changed: light"));
+        for call in [Call::LookGet, Call::LookList] {
+            let out = reply.run(call);
+            assert!(out.note.is_none() && out.rev.is_none() && !refused(&out));
+        }
+    }
+
+    #[test]
+    fn a_call_that_cannot_be_done_says_why_and_changes_nothing() {
+        for (call, line) in [
+            (set(json!({ "corners": 21 })), "Look not changed: corners can be 0 to 20."),
+            (set(json!({ "corners": 3, "base": "blue" })), "Look not changed: base can be light, dark."),
+            (set(json!({ "colors": { "page": "red" } })), "Look not changed: page must be a colour like #1a2b3c."),
+            (Call::LookUse { id: "nope".into() }, "Look not changed. There is no look with that id."),
+            (save("Night"), "Look not saved. Night is the name of a look the app has itself."),
+        ] {
+            let mut reply = Reply::new();
+            let before = reply.look();
+            let out = reply.run(call);
+            assert_eq!(text(&out), line);
+            assert!(refused(&out) && out.rev.is_none());
+            assert_eq!(out.note.unwrap().status, Status::Refused);
+            assert_eq!(reply.look(), before);
+        }
+        let mut reply = Reply::new();
+        let before = reply.look();
+        let out = reply.run(set(json!({ "colors": { "text": "#ffffff", "surface": "#ffff00" } })));
+        assert!(refused(&out) && text(&out).starts_with("Look not changed: the text would be hard to read."), "{}", text(&out));
+        assert_eq!(reply.look(), before);
+        // Switched off: no data, nothing changed.
+        for call in [Call::LookGet, Call::LookList, set(json!({ "corners": 3 }))] {
+            let mut reply = Reply::new();
+            let out = reply.run_as(call, false);
+            let Reaction::Answer { data, refused: true } = &out.reaction else { panic!("{:?}", out.reaction) };
+            assert_eq!(data["error"], "off");
+            assert!(data.get("look").is_none());
+            assert_eq!(out.note.unwrap().status, Status::Off);
+            assert_eq!(reply.look(), before);
+        }
+    }
+
+    #[test]
+    fn a_wrong_shape_ends_the_reply_and_nothing_runs() {
+        for changes in [
+            json!({ "cursor": 1 }),
+            json!({ "corners": "8" }),
+            json!({ "colors": { "nope": "#000000" } }),
+            json!({ "corners": 8, "colors": "red" }),
+        ] {
+            let mut reply = Reply::new();
+            let before = reply.look();
+            let out = reply.run(set(changes.clone()));
+            assert_eq!((out.reaction, out.note, out.rev), (Reaction::NotOurs, None, None), "{changes}");
+            assert_eq!(reply.looks.get()["look"], before);
+        }
+    }
+
+    #[test]
+    fn the_third_refusal_ends_the_reply() {
+        let mut reply = Reply::new();
+        for _ in 0..2 {
+            assert!(refused(&reply.run(set(json!({ "corners": 21 })))));
+        }
+        let third = reply.run(set(json!({ "corners": 21 })));
+        assert_eq!(third.reaction, Reaction::Stop(TOO_MANY_REFUSALS.into()));
+        assert!(third.note.is_some());
+    }
+
+    #[test]
+    fn one_reply_has_at_most_ten_actions_five_changes_and_one_save() {
+        let stop = Reaction::Stop(TOO_MANY.into());
+        let mut reply = Reply::new();
+        for _ in 0..10 {
+            assert_ne!(reply.run(Call::LookGet).reaction, stop);
+        }
+        assert_eq!(reply.run(Call::LookGet).reaction, stop);
+
+        let mut reply = Reply::new();
+        for i in 1..=5 {
+            assert_ne!(reply.run(set(json!({ "corners": i }))).reaction, stop);
+        }
+        assert_ne!(reply.run(Call::LookGet).reaction, stop);
+        for call in [set(json!({ "corners": 9 })), Call::LookUse { id: "night".into() }] {
+            assert_eq!(reply.run(call).reaction, stop);
+            assert_eq!(reply.look()["corners"], 5);
+        }
+
+        let mut reply = Reply::new();
+        assert_ne!(reply.run(save("One")).reaction, stop);
+        assert_eq!(reply.run(save("Two")).reaction, stop);
+        assert!(!reply.looks.list().to_string().contains("Two"));
+    }
+}

@@ -26,10 +26,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{Account, Agent, Detection, End, Step, Turn};
+use super::{Account, Agent, Call, Detection, End, Reaction, Step, Turn};
 
 /// Every option the restricted session needs; `--help` must list them all.
-const REQUIRED_OPTIONS: [&str; 13] = [
+const REQUIRED_OPTIONS: [&str; 16] = [
     "--restricted",
     "--tools",
     "--strict-mcp-config",
@@ -43,6 +43,10 @@ const REQUIRED_OPTIONS: [&str; 13] = [
     "--include-partial-messages",
     "--verbose",
     "--resume",
+    // For the app's own actions.
+    "--input-format",
+    "--mcp-config",
+    "--allowedTools",
 ];
 
 const CHECK_LIMIT: Duration = Duration::from_secs(10);
@@ -106,9 +110,9 @@ impl Agent for ClaudeCode {
     fn detect(&self) -> Detection {
         detect_at(find(), &Setup::real())
     }
-    fn run(&self, turn: Turn, stop: Arc<AtomicBool>, on_step: &mut dyn FnMut(Step)) -> End {
+    fn run(&self, turn: Turn, stop: Arc<AtomicBool>, on_step: &mut dyn FnMut(Step), act: &mut dyn FnMut(Call) -> Reaction) -> End {
         match find() {
-            Some(bin) => run_at(&bin, &Setup::real(), turn, &stop, on_step),
+            Some(bin) => run_at(&bin, &Setup::real(), turn, &stop, on_step, act),
             None => End::Failed(NOT_FOUND.into()),
         }
     }
@@ -125,8 +129,6 @@ struct Setup {
     state_home: Option<OsString>,
     /// Omarchy's account switcher, when it is on the `PATH`.
     switcher: Option<PathBuf>,
-    /// The one-action trial is on (`actions`).
-    actions: bool,
 }
 
 impl Setup {
@@ -135,8 +137,7 @@ impl Setup {
         let state_home = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty());
         let env = child_env();
         let switcher = switcher_in(&env);
-        let actions = std::env::var_os(actions::SWITCH).is_some_and(|v| v == "1");
-        Self { env, company: files::COMPANY_DIR.into(), state_home, switcher, actions }
+        Self { env, company: files::COMPANY_DIR.into(), state_home, switcher }
     }
 
     /// Does Omarchy choose the account? The switcher says so, whatever `bin`
@@ -382,7 +383,7 @@ enum Failure {
     SessionGone,
     /// The reply had a part that is not text or thinking, such as a tool use.
     NotText,
-    /// The trial only: a tool or value that is not one of our actions.
+    /// With actions offered: a tool or field that is not one of our actions.
     NotAllowed,
     Other,
 }
@@ -442,10 +443,10 @@ struct Stream {
     version: Option<String>,
     /// Set by the `result` message.
     result: Option<Result<(), Failure>>,
-    /// The one-action trial is on.
+    /// The look actions are offered.
     actions: bool,
-    /// What to send back to the program's last request.
-    answer: Option<actions::Answer>,
+    /// The program's last request, to be answered.
+    request: Option<actions::Request>,
 }
 
 impl Stream {
@@ -457,15 +458,16 @@ impl Stream {
         if !allowed_content(&msg, self.actions) {
             return Err(if self.actions { Failure::NotAllowed } else { Failure::NotText });
         }
+        // After the reply reported its end, nothing more runs.
+        if self.result.is_some() {
+            return Ok(());
+        }
         if self.actions && msg["type"] == "control_request" {
             // A tool call only counts after the start message was accepted.
             if msg["request"]["message"]["method"] == "tools/call" && !self.accepted {
                 return Err(Failure::OutOfOrder);
             }
-            self.answer = Some(actions::answer(&msg).ok_or(Failure::NotAllowed)?);
-            return Ok(());
-        }
-        if self.result.is_some() {
+            self.request = Some(actions::request(&msg).ok_or(Failure::NotAllowed)?);
             return Ok(());
         }
         match msg["type"].as_str() {
@@ -476,7 +478,10 @@ impl Stream {
                     .or(self.version.take());
                 let empty = |key: &str| msg[key].as_array().is_some_and(Vec::is_empty);
                 let ours = || {
-                    let tools = msg["tools"].as_array().is_some_and(|t| t.len() == 1 && t[0] == actions::TOOL);
+                    let wanted = actions::tools();
+                    let tools = msg["tools"]
+                        .as_array()
+                        .is_some_and(|t| t.len() == wanted.len() && wanted.iter().all(|w| t.iter().any(|v| v == w.as_str())));
                     let servers = msg["mcp_servers"].as_array().is_some_and(|s| {
                         s.len() == 1 && s[0]["name"] == actions::SERVER && s[0]["status"] == "connected"
                     });
@@ -550,14 +555,16 @@ impl Stream {
 }
 
 /// Second net: every content block the program reports, started in the stream or
-/// listed in a whole message, is text or thinking. With the trial on, also a use
-/// of our one tool (with good values once they are complete) and its answer.
+/// listed in a whole message, is text or thinking. With actions offered, also a
+/// use of one of our tools and its answer.
 fn allowed_content(msg: &Value, actions: bool) -> bool {
     let kind = msg["type"].as_str();
     let text = |block: &Value| {
         matches!(block["type"].as_str(), Some("text" | "thinking" | "redacted_thinking"))
     };
-    let ours = |block: &Value| actions && block["type"] == "tool_use" && block["name"] == actions::TOOL;
+    let ours = |block: &Value| {
+        actions && block["type"] == "tool_use" && actions::tools().iter().any(|t| block["name"] == t.as_str())
+    };
     match kind {
         Some("stream_event") if msg["event"]["type"] == "content_block_start" => {
             let block = &msg["event"]["content_block"];
@@ -566,15 +573,22 @@ fn allowed_content(msg: &Value, actions: bool) -> bool {
         Some("assistant" | "user") => msg["message"]["content"].as_array().is_none_or(|blocks| {
             blocks.iter().all(|block| {
                 text(block)
-                    || (kind == Some("assistant") && ours(block) && actions::colour(&block["input"]).is_some())
-                    || (actions && kind == Some("user") && block["type"] == "tool_result" && block["is_error"] != true)
+                    || (kind == Some("assistant") && ours(block))
+                    || (actions && kind == Some("user") && block["type"] == "tool_result")
             })
         }),
         _ => true,
     }
 }
 
-fn run_at(bin: &Path, setup: &Setup, turn: Turn, stop: &AtomicBool, on_step: &mut dyn FnMut(Step)) -> End {
+fn run_at(
+    bin: &Path,
+    setup: &Setup,
+    turn: Turn,
+    stop: &AtomicBool,
+    on_step: &mut dyn FnMut(Step),
+    act: &mut dyn FnMut(Call) -> Reaction,
+) -> End {
     let stopped = || stop.load(Ordering::SeqCst);
     if stopped() {
         return End::Stopped;
@@ -587,11 +601,8 @@ fn run_at(bin: &Path, setup: &Setup, turn: Turn, stop: &AtomicBool, on_step: &mu
     }
 
     let mut args = run_args(&turn.system_prompt, turn.session.as_deref());
-    if setup.actions {
-        args.extend(actions::ARGS.map(String::from));
-        if let Some(i) = args.iter().position(|a| a == "--system-prompt") {
-            args[i + 1] = format!("{}\n\n{}", args[i + 1], actions::PROMPT);
-        }
+    if turn.look {
+        args.extend(actions::args());
     }
     // Windows batch files (npm installs) cannot take line breaks in an argument.
     let batch = bin.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
@@ -610,10 +621,10 @@ fn run_at(bin: &Path, setup: &Setup, turn: Turn, stop: &AtomicBool, on_step: &mu
         return End::Failed("Claude Code could not be started.".into());
     };
 
-    // With the trial on, stdin stays open for the answers to the program's
+    // With actions offered, stdin stays open for the answers to the program's
     // requests. Dropping `input` closes it.
     let (tx_input, rx_input) = mpsc::channel::<String>();
-    let first = if setup.actions { actions::user_message(&turn.text) + "\n" } else { turn.text };
+    let first = if turn.look { actions::user_message(&turn.text) + "\n" } else { turn.text };
     let mut input = tx_input.send(first).is_ok().then_some(tx_input);
     if let Some(mut pipe) = tree.child.stdin.take() {
         // A thread: the program may not read.
@@ -625,7 +636,7 @@ fn run_at(bin: &Path, setup: &Setup, turn: Turn, stop: &AtomicBool, on_step: &mu
             }
         });
     }
-    if !setup.actions {
+    if !turn.look {
         input = None;
     }
     let stderr = tree.child.stderr.take().map(tail);
@@ -648,7 +659,9 @@ fn run_at(bin: &Path, setup: &Setup, turn: Turn, stop: &AtomicBool, on_step: &mu
         });
     }
 
-    let mut stream = Stream { actions: setup.actions, ..Stream::default() };
+    let mut stream = Stream { actions: turn.look, ..Stream::default() };
+    // Set when the core ends the reply over an action.
+    let mut ended: Option<String> = None;
     let mut result_at: Option<Instant> = None;
     let mut exited_at: Option<Instant> = None;
     let mut open = true;
@@ -668,18 +681,20 @@ fn run_at(bin: &Path, setup: &Setup, turn: Turn, stop: &AtomicBool, on_step: &mu
                     if let Err(failure) = stream.line(&line, on_step) {
                         break Some(failure);
                     }
-                    if let Some(answer) = stream.answer.take() {
-                        if stopped() {
-                            continue;
-                        }
-                        // The trial's whole effect: the checked colour, noted
-                        // in the chat's own folder.
-                        let noted = answer.colour.map(|c| std::fs::write(turn.chat_dir.join("trial-colour"), c));
-                        if noted.is_some_and(|r| r.is_err()) {
-                            break Some(Failure::Other);
-                        }
+                    if let Some(request) = stream.request.take().filter(|_| !stopped()) {
+                        let answer = match request {
+                            actions::Request::Protocol(line) => line,
+                            actions::Request::Call { call, id } => match act(call) {
+                                Reaction::Answer { data, refused } => id.answer(&data, refused),
+                                Reaction::NotOurs => break Some(Failure::NotAllowed),
+                                Reaction::Stop(why) => {
+                                    ended = Some(why);
+                                    break None;
+                                }
+                            },
+                        };
                         if let Some(input) = &input {
-                            let _ = input.send(answer.line + "\n");
+                            let _ = input.send(answer + "\n");
                         }
                     }
                 }
@@ -712,6 +727,9 @@ fn run_at(bin: &Path, setup: &Setup, turn: Turn, stop: &AtomicBool, on_step: &mu
     };
     tree.kill();
 
+    if let Some(why) = ended {
+        return End::Failed(why);
+    }
     let failure = match (broken, stream.result) {
         (Some(failure), _) => failure,
         (None, Some(Ok(()))) => return End::Done,
@@ -1049,84 +1067,124 @@ mod tests {
         (steps, broken, stream.result)
     }
 
-    #[test]
-    fn the_action_trial_lets_only_our_tool_and_good_values_through() {
-        use serde_json::json;
-        let init = INIT.replace(
-            r#""tools":[],"mcp_servers":[]"#,
-            r#""tools":["mcp__lt__set_colour"],"mcp_servers":[{"name":"lt","status":"connected"}]"#,
-        );
-        let use_of = |kind: &str, name: &str, input: Value| {
-            json!({ "type": "assistant", "message": { "content": [{ "type": kind, "name": name, "input": input }] } })
-                .to_string()
-        };
-        let request = |server: &str, method: &str, name: &str, args: Value| {
-            json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "mcp_message",
-                "server_name": server,
-                "message": { "id": 2, "method": method, "params": { "name": name, "arguments": args } } } })
-            .to_string()
-        };
-        let run = |lines: &[&str]| {
-            let mut stream = Stream { actions: true, ..Stream::default() };
-            let mut colour = None;
-            for line in lines {
-                stream.line(line, &mut |_| {})?;
-                colour = stream.answer.take().and_then(|a| a.colour).or(colour);
-            }
-            Ok::<_, Failure>(colour)
-        };
-        let good = json!({ "name": "accent", "value": "#A1b2C3" });
-        let used = use_of("tool_use", actions::TOOL, good.clone());
-        let call = request("lt", "tools/call", "set_colour", good.clone());
-        assert_eq!(run(&[&init, &used, &call]), Ok(Some("accent #A1b2C3\n".into())));
+    use serde_json::json;
 
-        // Anything else the model can ask for ends the reply.
+    /// The start message as it must look when the look actions are offered.
+    fn init_with_actions() -> String {
+        let tools = serde_json::to_string(&actions::tools()).unwrap();
+        INIT.replace(
+            r#""tools":[],"mcp_servers":[]"#,
+            &format!(r#""tools":{tools},"mcp_servers":[{{"name":"lt","status":"connected"}}]"#),
+        )
+    }
+
+    fn use_of(kind: &str, name: &str, input: Value) -> String {
+        json!({ "type": "assistant", "message": { "content": [{ "type": kind, "name": name, "input": input }] } }).to_string()
+    }
+
+    fn request(server: &str, method: &str, name: &str, args: Value) -> String {
+        json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "mcp_message",
+            "server_name": server,
+            "message": { "id": 2, "method": method, "params": { "name": name, "arguments": args } } } })
+        .to_string()
+    }
+
+    /// The calls the lines lead to, or why the reply ends.
+    fn calls(lines: &[&str]) -> Result<Vec<Call>, Failure> {
+        let mut stream = Stream { actions: true, ..Stream::default() };
+        let mut calls = Vec::new();
+        for line in lines {
+            stream.line(line, &mut |_| {})?;
+            if let Some(actions::Request::Call { call, .. }) = stream.request.take() {
+                calls.push(call);
+            }
+        }
+        Ok(calls)
+    }
+
+    #[test]
+    fn each_action_is_taken_with_exactly_its_fields() {
+        let init = init_with_actions();
+        for (name, args, call) in [
+            ("look_get", json!({}), Call::LookGet),
+            ("look_list", Value::Null, Call::LookList),
+            ("look_set", json!({ "changes": { "corners": 99 } }), Call::LookSet { changes: json!({ "corners": 99 }), partial: true }),
+            ("look_set", json!({ "changes": {}, "partial": false }), Call::LookSet { changes: json!({}), partial: false }),
+            ("look_use", json!({ "id": "night" }), Call::LookUse { id: "night".into() }),
+            ("look_save", json!({ "name": "Company" }), Call::LookSave { name: "Company".into() }),
+        ] {
+            let used = use_of("tool_use", &format!("mcp__lt__{name}"), args.clone());
+            let asked = request("lt", "tools/call", name, args);
+            assert_eq!(calls(&[&init, &used, &asked]), Ok(vec![call]), "{asked}");
+        }
+    }
+
+    #[test]
+    fn anything_but_our_actions_ends_the_reply() {
+        let init = init_with_actions();
         for (kind, name) in [
             ("tool_use", "Bash"),
             ("tool_use", "Write"),
             ("tool_use", "mcp__evil__run"),
-            ("tool_use", "mcp__lt__delete_all"),
+            ("tool_use", "mcp__lt__look_undo"),
             ("tool_use", "DeferredToolPlaceholder"),
             ("server_tool_use", "web_search"),
-            ("mcp_tool_use", actions::TOOL),
+            ("mcp_tool_use", "mcp__lt__look_get"),
         ] {
-            let line = use_of(kind, name, good.clone());
-            assert_eq!(run(&[&init, &line, &call]), Err(Failure::NotAllowed), "{line}");
+            let line = use_of(kind, name, json!({}));
+            assert_eq!(calls(&[&init, &line]), Err(Failure::NotAllowed), "{line}");
         }
-        for bad in [
-            json!({ "name": "font", "value": "#112233" }),
-            json!({ "name": "accent", "value": "red" }),
-            json!({ "name": "accent", "value": "#1122" }),
-            json!({ "name": "accent", "value": "#11223g" }),
-            json!({ "name": "accent", "value": "#112233; x" }),
-            json!({ "name": "accent", "value": "#112233", "more": 1 }),
-            json!({ "name": "accent" }),
-            json!(["accent", "#112233"]),
+        // Unknown action, unknown or missing field, wrong JSON type.
+        for (name, args) in [
+            ("look_undo", json!({})),
+            ("set_colour", json!({})),
+            ("look_get", json!({ "more": 1 })),
+            ("look_get", json!([])),
+            ("look_set", json!({})),
+            ("look_set", json!({ "changes": "dark" })),
+            ("look_set", json!({ "changes": {}, "partial": "yes" })),
+            ("look_set", json!({ "changes": {}, "partial": null })),
+            ("look_use", json!({ "id": 1 })),
+            ("look_save", json!({ "name": "A", "replace": true })),
         ] {
-            let line = use_of("tool_use", actions::TOOL, bad.clone());
-            assert_eq!(run(&[&init, &line]), Err(Failure::NotAllowed), "{line}");
-            let line = request("lt", "tools/call", "set_colour", bad);
-            assert_eq!(run(&[&init, &line]), Err(Failure::NotAllowed), "{line}");
+            let line = request("lt", "tools/call", name, args);
+            assert_eq!(calls(&[&init, &line]), Err(Failure::NotAllowed), "{line}");
         }
         for line in [
-            request("evil", "tools/call", "set_colour", good.clone()),
-            request("lt", "tools/call", "delete_all", good.clone()),
+            request("evil", "tools/call", "look_get", json!({})),
             request("lt", "resources/list", "", json!({})),
             json!({ "type": "control_request", "request_id": "r", "request": { "subtype": "can_use_tool" } }).to_string(),
         ] {
-            assert_eq!(run(&[&init, &line]), Err(Failure::NotAllowed), "{line}");
+            assert_eq!(calls(&[&init, &line]), Err(Failure::NotAllowed), "{line}");
         }
-        assert_eq!(run(&[&call]), Err(Failure::OutOfOrder));
-        // The start message must show exactly our one tool and server.
+        let get = request("lt", "tools/call", "look_get", json!({}));
+        assert_eq!(calls(&[&get]), Err(Failure::OutOfOrder));
+    }
+
+    #[test]
+    fn nothing_is_asked_after_the_reply_reported_its_end() {
+        let init = init_with_actions();
+        let get = request("lt", "tools/call", "look_get", json!({}));
+        for end in [RESULT.to_string(), RESULT.replace(r#""is_error":false"#, r#""is_error":true"#)] {
+            assert_eq!(calls(&[&init, &end, &get]), Ok(vec![]), "{end}");
+        }
+    }
+
+    #[test]
+    fn the_start_message_must_show_exactly_our_tools_and_server() {
+        let init = init_with_actions();
+        assert_eq!(calls(&[&init]), Ok(vec![]));
         for wrong in [
             INIT.to_string(),
-            init.replace(r#"["mcp__lt__set_colour"]"#, r#"["mcp__lt__set_colour","Bash"]"#),
+            init.replace(r#""mcp__lt__look_get","#, ""),
+            init.replace(r#""mcp__lt__look_get""#, r#""Bash""#),
+            init.replace(r#""mcp__lt__look_get","#, r#""mcp__lt__look_get","Bash","#),
             init.replace("connected", "failed"),
             init.replace(r#"[{"name":"lt","status":"connected"}]"#, r#"[{"name":"lt","status":"connected"},{"name":"x","status":"connected"}]"#),
         ] {
-            assert_eq!(run(&[&wrong]), Err(Failure::Unrestricted), "{wrong}");
+            assert_eq!(calls(&[&wrong]), Err(Failure::Unrestricted), "{wrong}");
         }
-        // With the trial off the same start message is refused, as before.
+        // Without actions the same start message is refused, as before.
         assert_eq!(feed(&[&init]).1, Err(Failure::Unrestricted));
     }
 
@@ -1297,7 +1355,7 @@ mod tests {
                 env.insert(home.into(), dir.join("home").into());
             }
             // No switcher: tests that want one name their stand-in.
-            Setup { env, company: dir.join("company"), state_home: Some(dir.join("state").into()), switcher: None, actions: false }
+            Setup { env, company: dir.join("company"), state_home: Some(dir.join("state").into()), switcher: None }
         }
 
         /// A fake `claude`: a shell script in its own temp folder.
@@ -1320,15 +1378,19 @@ mod tests {
                 std::fs::read_to_string(self.dir.path().join(name)).unwrap()
             }
 
-            fn run(&self, stop: &Arc<AtomicBool>, on_step: &mut dyn FnMut(Step)) -> End {
-                let turn = Turn {
+            fn turn(&self) -> Turn {
+                Turn {
                     chat_dir: self.dir.path().to_path_buf(),
                     text: "secret words".into(),
                     system_prompt: "line one\nline two".into(),
                     session: Some("s-0".into()),
                     account: Account { folder: PathBuf::new(), id: None },
-                };
-                run_at(&self.bin, &self.setup(), turn, stop, on_step)
+                    look: false,
+                }
+            }
+
+            fn run(&self, stop: &Arc<AtomicBool>, on_step: &mut dyn FnMut(Step)) -> End {
+                run_at(&self.bin, &self.setup(), self.turn(), stop, on_step, &mut |call| panic!("no actions were offered: {call:?}"))
             }
 
             fn setup(&self) -> Setup {
@@ -1394,6 +1456,41 @@ mod tests {
                 Path::new(fake.read("cwd").trim()).canonicalize().unwrap(),
                 fake.dir.path().canonicalize().unwrap()
             );
+        }
+
+        /// With actions offered: the message is one input line, a call is
+        /// answered on the same input, and the core can end the reply there.
+        #[test]
+        fn a_call_is_answered_on_the_input_and_can_end_the_reply() {
+            let asked = request("lt", "tools/call", "look_get", json!({}));
+            let body = format!(
+                "head -n 1 > \"$D/stdin\"\nprintf '%s|' \"$@\" > \"$D/args\"\n{}\n{}\nhead -n 1 > \"$D/answer\"\n{}\ncat > /dev/null",
+                echo(&init_with_actions()),
+                echo(&asked),
+                echo(RESULT)
+            );
+            for (reaction, end) in [
+                (Reaction::Answer { data: json!({ "n": 7 }), refused: false }, End::Done),
+                (Reaction::Stop("Enough.".into()), End::Failed("Enough.".into())),
+                (Reaction::NotOurs, End::Failed(Failure::NotAllowed.sentence("9.9.9"))),
+            ] {
+                let fake = Fake::new(&body);
+                let turn = Turn { look: true, ..fake.turn() };
+                let mut seen = Vec::new();
+                let got = run_at(&fake.bin, &fake.setup(), turn, &AtomicBool::new(false), &mut |_| {}, &mut |call| {
+                    seen.push(call);
+                    reaction.clone()
+                });
+                assert_eq!((got, seen), (end.clone(), vec![Call::LookGet]));
+                assert_eq!(fake.read("stdin"), actions::user_message("secret words") + "\n");
+                assert!(fake.read("args").contains(&format!("--allowedTools|{}|", actions::tools().join(","))));
+                if end == End::Done {
+                    let answer: Value = serde_json::from_str(&fake.read("answer")).unwrap();
+                    let result = &answer["response"]["response"]["mcp_response"]["result"];
+                    assert_eq!(result["content"][0]["text"], r#"{"n":7}"#);
+                    assert_eq!(result["isError"], false);
+                }
+            }
         }
 
         #[test]
@@ -1581,8 +1678,9 @@ mod tests {
                 system_prompt: "p".into(),
                 session: None,
                 account: account.clone(),
+                look: false,
             };
-            (account, run_at(&fake.bin, setup, turn, &Arc::default(), &mut |_| {}))
+            (account, run_at(&fake.bin, setup, turn, &Arc::default(), &mut |_| {}, &mut |_| Reaction::NotOurs))
         }
 
         #[test]

@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use super::{Account, Agent, Detection, End, Step, Turn};
+use super::actions::Gate;
+use super::{Account, Agent, Call, Detection, End, Step, Turn};
 use crate::core::{blocking, str_param, Core};
+use crate::look::store::Line;
 use crate::recording::{new_id, now_ms};
 use crate::util::{lock, write_atomic};
 
@@ -283,11 +285,20 @@ impl Reply {
             }
             chat.unsaved = true;
         };
+        let (looks, mut gate) = (core.looks(), Gate::default());
+        let mut act = |call: Call| {
+            let line = Line { chat_id: chat_id.clone(), message_id: message_id.clone(), action_id: new_id() };
+            let out = gate.run(&looks, call, true, line);
+            if let Some(rev) = out.rev {
+                core.look_changed(rev);
+            }
+            out.reaction
+        };
         let stop = slot.stop.clone();
         let end = if stop.load(Ordering::SeqCst) {
             End::Stopped
         } else {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.run(turn, stop, &mut on_step)))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.run(turn, stop, &mut on_step, &mut act)))
                 .unwrap_or_else(|_| End::Failed("The reply could not be read.".into()))
         };
 
@@ -489,6 +500,13 @@ impl Core {
         if let Some(id) = existing.as_deref().filter(|id| !valid_id(id)) {
             return Err(unknown_chat(id));
         }
+        // The action groups this app can show. Without any: text only.
+        let can: Vec<String> = match params.get("can") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|_| RpcError::new(codes::INVALID_PARAMS, "can must be a list of words"))?,
+        };
+        let look = can.iter().any(|group| group == "look");
         let new = existing.is_none();
         let chat_id = existing.unwrap_or_else(new_id);
         let slot = self.reserve(&chat_id)?;
@@ -542,7 +560,7 @@ impl Core {
         }
         let chat_dir = files_dir(&data, &chat_id).map_err(RpcError::failed)?;
         save(&data, &mut chat).map_err(RpcError::failed)?;
-        let turn = Turn { chat_dir, text, system_prompt: SKILLS.join("\n\n"), session: chat.session.clone(), account };
+        let turn = Turn { chat_dir, text, system_prompt: SKILLS.join("\n\n"), session: chat.session.clone(), account, look };
         let chat = Arc::new(Mutex::new(chat));
         if let Some(r) = lock(&self.agent.state).running.as_mut() {
             r.chat = Some(chat.clone());
@@ -607,6 +625,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+    use crate::agent::Reaction;
     use crate::core::{all_hosts, CoreConfig};
 
     /// Replies "Hi 👋" + " there"; a message "wait" then runs until stopped.
@@ -619,6 +638,9 @@ mod tests {
         /// The account in use, empty = the usual one.
         account: Mutex<String>,
         forgotten: Mutex<Vec<Account>>,
+        /// What the next replies ask of the app.
+        calls: Mutex<Vec<Call>>,
+        reactions: Mutex<Vec<Reaction>>,
     }
 
     fn account(folder: &str) -> Account {
@@ -651,13 +673,22 @@ mod tests {
             let usable = !self.unusable.load(Ordering::SeqCst);
             Detection { found: true, version: Some("1".into()), usable, problem: (!usable).then_some("too-old"), help: (!usable).then(|| "Update it.".into()) }
         }
-        fn run(&self, turn: Turn, stop: Arc<AtomicBool>, on_step: &mut dyn FnMut(Step)) -> End {
+        fn run(&self, turn: Turn, stop: Arc<AtomicBool>, on_step: &mut dyn FnMut(Step), act: &mut dyn FnMut(Call) -> Reaction) -> End {
             self.runs.fetch_add(1, Ordering::SeqCst);
             let wait = turn.text == "wait";
             lock(&self.turns).push(turn);
             on_step(Step::Session("session-1".into()));
             on_step(Step::Delta("Hi 👋".into()));
             on_step(Step::Delta(" there".into()));
+            for call in std::mem::take(&mut *lock(&self.calls)) {
+                let reaction = act(call);
+                lock(&self.reactions).push(reaction.clone());
+                match reaction {
+                    Reaction::Answer { .. } => {}
+                    Reaction::NotOurs => return End::Failed("not ours".into()),
+                    Reaction::Stop(why) => return End::Failed(why),
+                }
+            }
             while wait && !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -710,6 +741,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the reply did not end");
+    }
+
+    #[tokio::test]
+    async fn look_actions_are_offered_only_to_an_app_that_can_show_them() {
+        let root = tempfile::tempdir().unwrap();
+        let (core, fake) = with_fake(root.path());
+        call(&core, "agent.connect", json!({})).await.unwrap();
+        for can in [None, Some(json!(null)), Some(json!([])), Some(json!(["recordings"]))] {
+            let mut params = json!({ "text": "hi" });
+            if let Some(can) = can {
+                params["can"] = can;
+            }
+            let sent = call(&core, "agent.send", params).await.unwrap();
+            finished(&core, &sent["chatId"]).await;
+        }
+        assert!(lock(&fake.turns).iter().all(|t| !t.look && t.system_prompt == SKILLS.join("\n\n")));
+        for bad in [json!("look"), json!([1])] {
+            let error = call(&core, "agent.send", json!({ "text": "hi", "can": bad })).await.unwrap_err();
+            assert_eq!(error.code, codes::INVALID_PARAMS);
+        }
+
+        lock(&fake.calls).push(Call::LookSet { changes: json!({ "corners": 8 }), partial: true });
+        let mut events = core.subscribe();
+        let sent = call(&core, "agent.send", json!({ "text": "rounder", "can": ["look"] })).await.unwrap();
+        finished(&core, &sent["chatId"]).await;
+        assert!(lock(&fake.turns).last().unwrap().look);
+        assert_eq!(call(&core, "look.get", json!({})).await.unwrap()["look"]["corners"], 8);
+        let mut changed = false;
+        while let Ok(e) = events.try_recv() {
+            changed |= e["type"] == "look.changed";
+        }
+        assert!(changed);
     }
 
     #[tokio::test]

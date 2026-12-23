@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+mod actions;
 pub(crate) mod claude;
 pub(crate) mod service;
 
@@ -56,6 +57,30 @@ pub(crate) struct Turn {
     pub session: Option<String>,
     /// The account checked for this message: the reply must use exactly it.
     pub account: Account,
+    /// Offer the look actions (the app can show them). Without it: text only.
+    pub look: bool,
+}
+
+/// An action of this app that the agent asked for. The adapter has checked
+/// that the action exists and that its fields have the right names and types.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Call {
+    LookGet,
+    LookList,
+    LookSet { changes: serde_json::Value, partial: bool },
+    LookUse { id: String },
+    LookSave { name: String },
+}
+
+/// What the core says to a [`Call`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Reaction {
+    /// Tell the agent and go on. `refused` = nothing was changed.
+    Answer { data: serde_json::Value, refused: bool },
+    /// Not one of the app's actions: the reply ends and nothing runs.
+    NotOurs,
+    /// The reply ends, with this sentence.
+    Stop(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,8 +117,10 @@ pub(crate) trait Agent: Send + Sync {
     /// Blocking. Runs only version and help checks.
     fn detect(&self) -> Detection;
     /// Blocking until the reply ended. Sets no state of its own: everything
-    /// goes through `on_step`. Setting `stop` ends it within 2 seconds.
-    fn run(&self, turn: Turn, stop: Arc<AtomicBool>, on_step: &mut dyn FnMut(Step)) -> End;
+    /// goes through `on_step`, and every action through `act`, which is not
+    /// called once the reply reported its end. Setting `stop` ends it within 2
+    /// seconds.
+    fn run(&self, turn: Turn, stop: Arc<AtomicBool>, on_step: &mut dyn FnMut(Step), act: &mut dyn FnMut(Call) -> Reaction) -> End;
     /// Blocking. Delete the agent's own copy of the chat that ran in
     /// `chat_dir` (an absolute folder the core made), under `account`.
     fn forget(&self, chat_dir: &Path, account: &Account) -> Result<(), String>;

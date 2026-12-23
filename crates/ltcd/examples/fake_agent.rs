@@ -34,7 +34,7 @@
 //! Run directly (not through the core), `FAKE_AGENT_OLD=1` and
 //! `FAKE_AGENT_LOG=<file>` work too.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -56,6 +56,9 @@ const OPTIONS: &[&str] = &[
     "--include-partial-messages",
     "--verbose",
     "--resume",
+    "--input-format",
+    "--mcp-config",
+    "--allowedTools",
 ];
 
 fn main() {
@@ -137,12 +140,21 @@ fn reply(args: &[String], old: bool) -> i32 {
         eprintln!("error: unknown option '--restricted'");
         return 1;
     }
+    // With the look actions offered the message is one JSON line, and stdin
+    // stays open for the answers to the calls.
+    let actions = value_of(args, "--input-format").is_some();
     let mut message = String::new();
-    let _ = std::io::stdin().read_to_string(&mut message);
+    if actions {
+        let _ = std::io::stdin().lock().read_line(&mut message);
+        let line: Value = serde_json::from_str(&message).unwrap_or_default();
+        message = line["message"]["content"].as_str().unwrap_or_default().to_string();
+    } else {
+        let _ = std::io::stdin().read_to_string(&mut message);
+    }
     let message = message.to_lowercase();
     let says = |word: &str| message.contains(word);
 
-    let resumed = args.iter().position(|a| a == "--resume").and_then(|i| args.get(i + 1));
+    let resumed = value_of(args, "--resume");
     let session = resumed.cloned().unwrap_or_else(new_session_id);
     let mut child: Option<Child> = says("slow").then(spawn_sleeper).flatten();
     log(args, child.as_ref().map(Child::id));
@@ -151,8 +163,12 @@ fn reply(args: &[String], old: bool) -> i32 {
         println!("this is not JSON {{{{");
         return 0;
     }
-    let tools: &[&str] = if says("tools") { &["Bash"] } else { &[] };
-    emit(&json!({ "type": "system", "subtype": "init", "tools": tools, "mcp_servers": [], "session_id": session }));
+    let mut tools: Vec<&str> = value_of(args, "--allowedTools").map(|t| t.split(',').collect()).unwrap_or_default();
+    if says("tools") {
+        tools.push("Bash");
+    }
+    let servers = if actions { json!([{ "name": "lt", "status": "connected" }]) } else { json!([]) };
+    emit(&json!({ "type": "system", "subtype": "init", "tools": tools, "mcp_servers": servers, "session_id": session }));
     if says("pause") {
         sleep(Duration::from_secs(60));
     }
@@ -201,6 +217,10 @@ fn reply(args: &[String], old: bool) -> i32 {
     emit(&json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "text", "text": full }] }, "session_id": session }));
     emit(&json!({ "type": "result", "subtype": "success", "is_error": false, "result": full, "session_id": session }));
     0
+}
+
+fn value_of<'a>(args: &'a [String], option: &str) -> Option<&'a String> {
+    args.iter().position(|a| a == option).and_then(|i| args.get(i + 1))
 }
 
 /// A copy of this program that only sleeps. It shares stdout, as a tool's
