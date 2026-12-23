@@ -37,6 +37,8 @@ impl Core {
         for sub in ["home", "path", "run"] {
             std::fs::create_dir(dir.path().join(sub)).unwrap();
         }
+        // The fake writes its run log only when this file is there.
+        std::fs::write(dir.path().join("home").join("fake-agent.log"), "").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -71,8 +73,6 @@ impl Core {
             .env("USERPROFILE", self.path("home"))
             .env("PATH", self.path("path"))
             .env("CLAUDE_BIN", &self.claude_bin)
-            .env("FAKE_AGENT_LOG", self.path("agent.log"))
-            .env_remove("FAKE_AGENT_OLD")
             .env_remove("APPDIR")
             .env_remove("CLAUDECODE")
             .envs(self.env.iter().map(|(k, v)| (k, v)))
@@ -122,7 +122,7 @@ impl Core {
 
     /// Every run of the fake agent so far.
     fn runs(&self) -> Vec<Value> {
-        let text = std::fs::read_to_string(self.path("agent.log")).unwrap_or_default();
+        let text = std::fs::read_to_string(self.path("home").join("fake-agent.log")).unwrap_or_default();
         text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
     }
 
@@ -326,6 +326,86 @@ async fn status_looks_for_the_agent_afresh_on_every_call() {
 }
 
 #[tokio::test]
+async fn only_the_listed_variables_reach_the_agent() {
+    const DROPPED: [&str; 10] = [
+        "CLAUDECODE",
+        "CLAUDE_CODE_EXTRA_BODY",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "NODE_OPTIONS",
+        "SOMETHING_INVENTED_7731",
+        "LTC_DATA_DIR",
+    ];
+    const KEPT: [&str; 4] = ["HOME", "PATH", "HTTPS_PROXY", "CLAUDE_CONFIG_DIR"];
+    let mut core = Core::new();
+    for name in DROPPED.iter().filter(|n| **n != "LTC_DATA_DIR").chain(&KEPT[2..]) {
+        core.env.push((name.to_string(), "1".into()));
+    }
+    let client = core.start().await;
+    call(&client, "agent.connect", json!({})).await;
+    let (chat, reply) = send(&client, None, "hello").await;
+    assert_eq!(finished(&client, &chat, &reply).await["state"], "done");
+    assert_eq!(call(&client, "agent.delete", json!({ "chatId": chat })).await["agentCopyDeleted"], true);
+
+    let runs = core.runs();
+    for kind in ["--version", "--help", "-p", "purge"] {
+        assert!(runs.iter().any(|r| args(r)[0] == kind), "no {kind} run: {runs:?}");
+    }
+    for run in &runs {
+        let names: Vec<String> = run["env"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_ascii_uppercase()).collect();
+        for name in DROPPED {
+            assert!(!names.iter().any(|n| n == name), "{name} reached {:?}", args(run));
+        }
+        for name in KEPT {
+            assert!(names.iter().any(|n| n == name), "{name} missing for {:?}", args(run));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_first_message_stopped_before_any_reply_starts_a_new_session() {
+    let (core, client) = connected().await;
+    let stopped_early = |prompts: usize| {
+        let (core, client) = (&core, &client);
+        async move {
+            let (chat, reply) = send(client, None, "pause").await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while core.prompts().len() < prompts {
+                assert!(Instant::now() < deadline, "the agent did not start");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Long enough for the start message to have been read.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(call(client, "agent.stop", json!({ "chatId": chat })).await["stopped"], true);
+            let m = finished(client, &chat, &reply).await;
+            assert_eq!((&m["state"], &m["text"]), (&json!("stopped"), &json!("")), "{m}");
+            chat
+        }
+    };
+
+    let chat = stopped_early(1).await;
+    let (_, next) = send(&client, Some(&chat), "hello").await;
+    assert_eq!(finished(&client, &chat, &next).await["state"], "done");
+    let runs = core.prompts();
+    assert_eq!(value_of(&runs[1], "--resume"), None, "there is no session to continue yet");
+    // From here on the chat has one.
+    let (_, third) = send(&client, Some(&chat), "hello").await;
+    assert_eq!(finished(&client, &chat, &third).await["state"], "done");
+    assert!(value_of(core.prompts().last().unwrap(), "--resume").is_some());
+
+    // Deleting such a chat still asks the agent to remove what it saved.
+    let chat = stopped_early(4).await;
+    let folder = core.prompts().last().unwrap()["cwd"].as_str().unwrap().to_string();
+    assert_eq!(call(&client, "agent.delete", json!({ "chatId": chat })).await["agentCopyDeleted"], true);
+    let purge = core.runs().into_iter().rfind(|r| args(r)[0] == "purge").expect("no purge run");
+    assert_eq!(Path::new(&args(&purge)[2]).file_name(), Path::new(&folder).file_name());
+    assert!(args(&purge)[2].contains(&chat), "{purge}");
+}
+
+#[tokio::test]
 async fn found_but_not_connected_refuses_to_send() {
     let mut core = Core::new();
     let client = core.start().await;
@@ -351,7 +431,7 @@ async fn found_but_not_connected_refuses_to_send() {
 #[tokio::test]
 async fn an_old_version_is_refused() {
     let mut core = Core::new();
-    core.env.push(("FAKE_AGENT_OLD".into(), "1".into()));
+    std::fs::write(core.path("home").join("fake-agent.old"), "").unwrap();
     let client = core.start().await;
 
     let status = call(&client, "agent.status", json!({})).await;

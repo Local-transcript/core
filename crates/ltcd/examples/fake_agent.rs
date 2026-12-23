@@ -7,7 +7,8 @@
 //! cargo build -p ltcd -p ltc --bins --example fake_agent
 //! export LTC_SOCKET=/tmp/fake/x.sock LTC_DATA_DIR=/tmp/fake/data LTC_MIRROR_DIR=/tmp/fake/folders
 //! export CLAUDE_BIN="$PWD/target/debug/examples/fake_agent"     # .exe on Windows
-//! export FAKE_AGENT_LOG=/tmp/fake/agent.log                     # optional
+//! export HOME=/tmp/fake/home; mkdir -p "$HOME"                   # USERPROFILE on Windows
+//! touch "$HOME/fake-agent.log"                                   # optional run log
 //! ./target/debug/ltcd &      # these variables are read by the core, so set them first
 //! ./target/debug/ltc agent connect
 //! ```
@@ -19,14 +20,21 @@
 //! - `crash`: exits with code 3 in the middle of the reply
 //! - `tools`: says at the start that it has a tool (the core must refuse it)
 //! - `garbage`: prints something that is not JSON and exits
+//! - `pause`: says nothing for a long time after starting (to stop it there)
 //!
 //! The message itself is never repeated in the reply or written anywhere.
 //!
-//! Environment (inherited from the core):
-//! - `FAKE_AGENT_OLD=1`: act as an old version without `--restricted`
-//! - `FAKE_AGENT_LOG=<file>`: one JSON line per run: `{args, cwd, pid, child}`
+//! The core passes only a short list of variables on, so the switches are files
+//! in the home folder:
+//! - `fake-agent.old` exists: act as an old version without `--restricted`
+//! - `fake-agent.log` exists: one JSON line is added per run:
+//!   `{args, cwd, pid, child, env}` (`env`: the variable names, no values)
+//!
+//! Run directly (not through the core), `FAKE_AGENT_OLD=1` and
+//! `FAKE_AGENT_LOG=<file>` work too.
 
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -52,7 +60,7 @@ const OPTIONS: &[&str] = &[
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let first = args.first().map(String::as_str).unwrap_or_default();
-    let old = std::env::var_os("FAKE_AGENT_OLD").is_some_and(|v| !v.is_empty() && v != "0");
+    let old = std::env::var_os("FAKE_AGENT_OLD").is_some_and(|v| !v.is_empty() && v != "0") || home_file("fake-agent.old").is_some();
 
     // The child of a `slow` reply.
     if first == "--fake-sleep" {
@@ -84,13 +92,19 @@ fn help(old: bool) {
     println!("\nCommands:\n  purge [options] [path]");
 }
 
+/// A file of that name in the home folder, if there is one.
+fn home_file(name: &str) -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"].iter().filter_map(std::env::var_os).map(|h| PathBuf::from(h).join(name)).find(|p| p.is_file())
+}
+
 fn log(args: &[String], child: Option<u32>) {
-    let Some(path) = std::env::var_os("FAKE_AGENT_LOG").filter(|p| !p.is_empty()) else { return };
+    let named = std::env::var_os("FAKE_AGENT_LOG").filter(|p| !p.is_empty()).map(PathBuf::from);
+    let Some(path) = named.or_else(|| home_file("fake-agent.log")) else { return };
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-    let line = format!("{}\n", json!({ "args": args, "cwd": cwd, "pid": std::process::id(), "child": child }));
+    let line = format!("{}\n", json!({ "args": args, "cwd": cwd, "pid": std::process::id(), "child": child, "env": std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned()).collect::<Vec<_>>() }));
     let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
     if let Err(e) = file.and_then(|mut f| f.write_all(line.as_bytes())) {
-        eprintln!("fake agent: cannot write FAKE_AGENT_LOG: {e}");
+        eprintln!("fake agent: cannot write the run log: {e}");
     }
 }
 
@@ -138,6 +152,9 @@ fn reply(args: &[String], old: bool) -> i32 {
     }
     let tools: &[&str] = if says("tools") { &["Bash"] } else { &[] };
     emit(&json!({ "type": "system", "subtype": "init", "tools": tools, "mcp_servers": [], "session_id": session }));
+    if says("pause") {
+        sleep(Duration::from_secs(60));
+    }
     if says("tools") {
         // Long enough to be ended by the core before it says anything.
         sleep(Duration::from_secs(5));

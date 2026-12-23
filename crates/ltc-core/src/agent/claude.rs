@@ -5,6 +5,7 @@
 //! The program is never run with fewer restrictions: an install that lacks one
 //! of them is refused.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -68,7 +69,7 @@ impl Agent for ClaudeCode {
         "api.anthropic.com (via Claude Code)"
     }
     fn notice(&self) -> &'static str {
-        "Messages go to Anthropic through your own Claude account. Your meetings are not shared."
+        "Messages go to Anthropic through your own Claude account. Claude Code adds basic details such as the folder path, system version, date, a device id and a note identifying your account. If a company manages Claude Code, its rules still apply and it can see messages. Your meetings are not shared."
     }
     fn detect(&self) -> Detection {
         detect_at(find())
@@ -250,6 +251,8 @@ fn classify(text: &str) -> Failure {
 struct Stream {
     accepted: bool,
     session_sent: bool,
+    /// From the start message, kept back until there is something to continue.
+    session_id: Option<String>,
     sent_text: bool,
     limited: bool,
     version: Option<String>,
@@ -278,7 +281,9 @@ impl Stream {
                     return Err(Failure::Unrestricted);
                 }
                 self.accepted = true;
-                self.session(&msg, on_step);
+                // Not reported yet: a program stopped this early has saved
+                // nothing, and resuming it would fail for good.
+                self.session_id = msg["session_id"].as_str().map(str::to_string);
             }
             Some("stream_event") => {
                 let event = &msg["event"];
@@ -288,6 +293,7 @@ impl Stream {
                             return Err(Failure::OutOfOrder);
                         }
                         self.sent_text = true;
+                        self.session(None, on_step);
                         on_step(Step::Delta(text.to_string()));
                     }
                 }
@@ -301,13 +307,16 @@ impl Stream {
                     if !self.accepted {
                         return Err(Failure::OutOfOrder);
                     }
-                    self.session(&msg, on_step);
+                    self.session(msg["session_id"].as_str(), on_step);
                     // No partial messages came: the result holds the reply.
                     if !self.sent_text && !text.is_empty() {
                         on_step(Step::Delta(text.to_string()));
                     }
                     self.result = Some(Ok(()));
                 } else {
+                    if self.accepted {
+                        self.session(None, on_step);
+                    }
                     let mut failure = classify(&format!("{text} {}", msg["errors"]));
                     if failure == Failure::Other && self.limited {
                         failure = Failure::Limit;
@@ -321,11 +330,12 @@ impl Stream {
         Ok(())
     }
 
-    fn session(&mut self, msg: &Value, on_step: &mut dyn FnMut(Step)) {
+    /// Report the session id once: the start message's, else `id`.
+    fn session(&mut self, id: Option<&str>, on_step: &mut dyn FnMut(Step)) {
         if self.session_sent {
             return;
         }
-        if let Some(id) = msg["session_id"].as_str().filter(|id| valid_session(id)) {
+        if let Some(id) = self.session_id.as_deref().or(id).filter(|id| valid_session(id)) {
             self.session_sent = true;
             on_step(Step::Session(id.to_string()));
         }
@@ -469,10 +479,70 @@ fn forget_at(bin: Option<PathBuf>, chat_dir: &Path) -> Result<(), String> {
 
 // ------------------------------------------------------------------ processes
 
+/// The only environment variables the program gets. Everything else is dropped:
+/// some add tools or send the messages elsewhere, past every option above.
+const KEPT_ENV: &[&str] = &[
+    // Who and where.
+    "HOME", "USER", "LOGNAME", "PATH", "CLAUDE_CONFIG_DIR",
+    // Temporary files.
+    "TMPDIR", "TEMP", "TMP",
+    // Language.
+    "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
+    // Proxy.
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    // Certificates.
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+];
+
+/// What Windows programs need on top.
+const KEPT_ENV_WINDOWS: &[&str] = &[
+    "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "OS",
+    "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+];
+
+/// Windows variable names have no letter case.
+fn kept(name: &str, windows: bool) -> bool {
+    if windows {
+        KEPT_ENV.iter().chain(KEPT_ENV_WINDOWS).any(|k| k.eq_ignore_ascii_case(name))
+    } else {
+        KEPT_ENV.contains(&name)
+    }
+}
+
+/// Every check, reply and purge starts here.
 fn program(bin: &Path) -> Command {
-    let mut cmd = crate::proc::command(bin);
-    cmd.env_remove("CLAUDECODE").stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os()
+        .filter(|(name, _)| name.to_str().is_some_and(|n| kept(n, cfg!(windows))))
+        .collect();
+    // Inside an AppImage the bundle's own paths are taken out again.
+    for (name, value) in crate::proc::command(bin).get_envs() {
+        if env.contains_key(name) {
+            match value {
+                Some(value) => env.insert(name.to_owned(), value.to_owned()),
+                None => env.remove(name),
+            };
+        }
+    }
+    let mut cmd = Command::new(bin);
+    cmd.env_clear().envs(env).stdout(Stdio::piped()).stderr(Stdio::piped());
+    no_window(&mut cmd);
     cmd
+}
+
+/// The core has no console: without this Windows opens one for every child.
+fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
 struct Output {
@@ -601,11 +671,13 @@ impl ProcTree {
         match &self.job {
             Some(job) => job.terminate(),
             None => {
-                let _ = crate::proc::command("taskkill")
+                let mut taskkill = crate::proc::command("taskkill");
+                taskkill
                     .args(["/T", "/F", "/PID", &self.child.id().to_string()])
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                    .stderr(Stdio::null());
+                no_window(&mut taskkill);
+                let _ = taskkill.status();
             }
         }
         let _ = self.child.kill();
@@ -646,7 +718,7 @@ mod job {
             }
             let job = Job(handle);
             // SAFETY: both handles are open.
-            let ok = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as *mut c_void) };
+            let ok = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) };
             (ok != 0).then_some(job)
         }
 
@@ -717,6 +789,42 @@ mod tests {
         assert_eq!(choose(None, other), other());
         let exe = std::env::current_exe().unwrap();
         assert_eq!(choose(Some(exe.clone().into()), other), Some(exe));
+    }
+
+    #[test]
+    fn only_listed_variables_are_kept() {
+        for windows in [false, true] {
+            for name in [
+                "CLAUDECODE", "CLAUDE_CODE_EXTRA_BODY", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                "NODE_OPTIONS", "LD_PRELOAD", "SOMETHING_INVENTED", "LC_INVENTED",
+            ] {
+                assert!(!kept(name, windows), "{name}");
+            }
+            for name in ["HOME", "PATH", "TMPDIR", "LANG", "HTTPS_PROXY", "SSL_CERT_FILE", "CLAUDE_CONFIG_DIR"] {
+                assert!(kept(name, windows), "{name}");
+            }
+        }
+        assert!(kept("Path", true) && kept("SystemRoot", true) && kept("ComSpec", true));
+        assert!(!kept("Path", false) && !kept("SystemRoot", false));
+    }
+
+    #[test]
+    fn the_session_is_kept_only_once_there_is_a_reply() {
+        let failed = r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit","session_id":"s-1"}"#;
+        // Stopped or crashed before any text: nothing to continue.
+        assert!(feed(&[INIT]).0.is_empty());
+        assert!(feed(&[INIT, THINKING]).0.is_empty());
+        assert_eq!(feed(&[INIT, DELTA]).0[0], Step::Session("s-1".into()));
+        assert_eq!(feed(&[INIT, failed]).0, [Step::Session("s-1".into())]);
+    }
+
+    #[test]
+    fn the_notice_names_what_is_added() {
+        let notice = ClaudeCode.notice();
+        for part in ["folder path", "system version", "date", "device id", "identifying your account", "company", "meetings are not shared"] {
+            assert!(notice.contains(part), "{part}");
+        }
     }
 
     #[test]
