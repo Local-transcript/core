@@ -27,6 +27,11 @@ const SKILLS: &[&str] = &[include_str!("skills/about-this-app.md")];
 /// Setting holding the connected agent's id (null = none).
 const SETTING: &str = "agent-connected";
 const DEFAULT_AGENT: &str = "claude-code";
+/// Setting holding the look switch: `{on, notice}`. Absent = never decided.
+const LOOK_SWITCH: &str = "agent-look";
+/// Raised when the notice about look changes says something new: an older
+/// acceptance then no longer counts.
+const LOOK_NOTICE: u64 = 1;
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 /// How long stop, delete, disconnect and shutdown wait for the reply to end.
 const STOP_WAIT: Duration = Duration::from_secs(3);
@@ -237,6 +242,18 @@ fn title_of(text: &str) -> String {
     }
 }
 
+// --- the switches ------------------------------------------------------------
+
+/// `None` = the user has not been asked yet (or accepted an older notice).
+fn look_switch(data: &Path, key: &[u8; 32]) -> Option<bool> {
+    let settings = crate::settings::load(data, key);
+    let stored = settings.get(LOOK_SWITCH)?;
+    match stored["on"].as_bool()? {
+        true => (stored["notice"] == LOOK_NOTICE).then_some(true),
+        false => Some(false),
+    }
+}
+
 // --- one reply ---------------------------------------------------------------
 
 struct Reply {
@@ -288,7 +305,9 @@ impl Reply {
         let (looks, mut gate) = (core.looks(), Gate::default());
         let mut act = |call: Call| {
             let line = Line { chat_id: chat_id.clone(), message_id: message_id.clone(), action_id: new_id() };
-            let out = gate.run(&looks, call, true, line);
+            // Asked at every call: the user can turn it off during a reply.
+            let allowed = look_switch(&data, &core.engine.config.secret_key) == Some(true);
+            let out = gate.run(&looks, call, allowed, line);
             if let Some(rev) = out.rev {
                 core.look_changed(rev);
             }
@@ -345,6 +364,7 @@ impl Core {
                 self.emit("agent.state", status.clone());
                 Ok(status)
             }
+            "agent.setSwitch" => self.agent_set_switch(&params).await,
             "agent.chats" => self.agent_chats().await,
             "agent.chat" => self.agent_chat(str_param(&params, "chatId")?).await,
             "agent.send" => self.agent_send(&params).await,
@@ -411,7 +431,22 @@ impl Core {
                 "destination": a.destination(), "notice": a.notice(),
             }));
         }
-        Ok(json!({ "connected": connected, "agents": agents }))
+        let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
+        let look = blocking(move || Ok(look_switch(&dir, &key))).await?;
+        Ok(json!({ "connected": connected, "agents": agents, "actions": ["look"], "switches": { "look": look } }))
+    }
+
+    async fn agent_set_switch(&self, params: &Value) -> Result<Value, RpcError> {
+        if str_param(params, "group")? != "look" {
+            return Err(RpcError::new(codes::INVALID_PARAMS, "There is no such switch. This version has: look."));
+        }
+        let on = params["on"].as_bool().ok_or_else(|| RpcError::new(codes::INVALID_PARAMS, "on must be true or false"))?;
+        let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
+        let value = json!({ "on": on, "notice": LOOK_NOTICE });
+        blocking(move || crate::settings::set(&dir, &key, LOOK_SWITCH, value)).await?;
+        let status = self.agent_status().await?;
+        self.emit("agent.state", status.clone());
+        Ok(status)
     }
 
     /// Found and with every restriction option, or the sentence that says why not.
@@ -762,6 +797,7 @@ mod tests {
             assert_eq!(error.code, codes::INVALID_PARAMS);
         }
 
+        allow(&core).await;
         lock(&fake.calls).push(Call::LookSet { changes: json!({ "corners": 8 }), partial: true });
         let mut events = core.subscribe();
         let sent = call(&core, "agent.send", json!({ "text": "rounder", "can": ["look"] })).await.unwrap();
@@ -773,6 +809,42 @@ mod tests {
             changed |= e["type"] == "look.changed";
         }
         assert!(changed);
+    }
+
+    async fn allow(core: &Arc<Core>) {
+        call(core, "agent.setSwitch", json!({ "group": "look", "on": true })).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn look_changes_need_the_users_permission_once() {
+        let root = tempfile::tempdir().unwrap();
+        let (core, fake) = with_fake(root.path());
+        let status = call(&core, "agent.connect", json!({})).await.unwrap();
+        // Connecting allows nothing: an older app cannot have shown the notice.
+        assert_eq!((&status["actions"], &status["switches"]), (&json!(["look"]), &json!({ "look": null })));
+        for bad in [json!({ "group": "recordings", "on": true }), json!({ "group": "look", "on": "yes" }), json!({ "group": "look" })] {
+            assert_eq!(call(&core, "agent.setSwitch", bad).await.unwrap_err().code, codes::INVALID_PARAMS);
+        }
+        let ask = |core: Arc<Core>, fake: Arc<Fake>| async move {
+            lock(&fake.calls).push(Call::LookSet { changes: json!({ "corners": 8 }), partial: true });
+            let sent = call(&core, "agent.send", json!({ "text": "rounder", "can": ["look"] })).await.unwrap();
+            finished(&core, &sent["chatId"]).await;
+            let reaction = lock(&fake.reactions).pop().unwrap();
+            let corners = call(&core, "look.get", json!({})).await.unwrap()["look"]["corners"].clone();
+            (matches!(reaction, Reaction::Answer { refused: true, .. }), corners)
+        };
+        assert_eq!(ask(core.clone(), fake.clone()).await, (true, json!(0)));
+        let mut events = core.subscribe();
+        let off = call(&core, "agent.setSwitch", json!({ "group": "look", "on": false })).await.unwrap();
+        assert_eq!(off["switches"]["look"], false);
+        assert_eq!(events.try_recv().unwrap()["type"], "agent.state");
+        assert_eq!(ask(core.clone(), fake.clone()).await, (true, json!(0)));
+        allow(&core).await;
+        assert_eq!(call(&core, "agent.status", json!({})).await.unwrap()["switches"]["look"], true);
+        assert_eq!(ask(core.clone(), fake.clone()).await, (false, json!(8)));
+        // An acceptance of an older notice does not count.
+        call(&core, "settings.set", json!({ "key": LOOK_SWITCH, "value": { "on": true, "notice": 0 } })).await.unwrap();
+        assert!(call(&core, "agent.status", json!({})).await.unwrap()["switches"]["look"].is_null());
     }
 
     #[tokio::test]
