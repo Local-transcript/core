@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{effective, merged, ready, unreadable, words, Refusal};
+use super::{effective, merged, ready, unreadable, words, worsened, Refusal};
 use crate::recording::new_id;
 use crate::util::{lock, write_atomic};
 
@@ -17,6 +17,10 @@ const SAVED: usize = 50;
 const NAME_CHARS: usize = 40;
 /// How many undone changes are remembered for their lines in chats.
 const UNDONE: usize = 200;
+
+/// The user's own last look, in the list and for `use`.
+const LAST_ID: &str = "last-own";
+const LAST_NAME: &str = "Your last look";
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -36,6 +40,9 @@ struct Current {
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
+    /// The agent changed it last; otherwise it is the user's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    agent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +67,9 @@ struct File {
     history: Vec<Entry>,
     undone: Vec<u64>,
     own: Vec<Own>,
+    /// The last look the user set by hand, or had before the agent's first
+    /// change. Not part of the history, so nothing pushes it out.
+    last_own: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -109,8 +119,17 @@ fn path(dir: &Path) -> std::path::PathBuf {
 }
 
 impl Looks {
+    /// The stored looks. The first call converts the older `appearance`
+    /// setting and stores it; later writes to that setting change nothing.
     fn load(&self) -> File {
-        std::fs::read(path(&self.dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let mut file: File = std::fs::read(path(&self.dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        if file.current.is_none() {
+            file.current = Some(self.converted());
+            if let Err(e) = self.store(&mut file) {
+                eprintln!("ltcd: {}", e.sentence());
+            }
+        }
+        file
     }
 
     fn store(&self, file: &mut File) -> Result<(), Fail> {
@@ -123,17 +142,18 @@ impl Looks {
         write_atomic(&path, &bytes, Some(0o600)).map_err(Fail::Io)
     }
 
-    /// The stored look, or the one made from `appearance`.
+    fn converted(&self) -> Current {
+        let settings = crate::settings::load(&self.dir, &self.key);
+        // The app keeps the setting as JSON in a string.
+        let raw = match settings.get("appearance") {
+            Some(Value::String(text)) => serde_json::from_str(text).unwrap_or_default(),
+            other => other.cloned().unwrap_or_default(),
+        };
+        Current { look: ready::from_appearance(&raw), name: None, id: None, agent: false }
+    }
+
     fn current(&self, file: &File) -> Current {
-        file.current.clone().unwrap_or_else(|| {
-            let settings = crate::settings::load(&self.dir, &self.key);
-            // The app keeps the setting as JSON in a string.
-            let raw = match settings.get("appearance") {
-                Some(Value::String(text)) => serde_json::from_str(text).unwrap_or_default(),
-                other => other.cloned().unwrap_or_default(),
-            };
-            Current { look: ready::from_appearance(&raw), name: None, id: None }
-        })
+        file.current.clone().unwrap_or_else(|| self.converted())
     }
 
     /// The look on screen; true when it is the standard one because a newer
@@ -174,15 +194,15 @@ impl Looks {
         self.view(&self.load())
     }
 
-    /// Whether `change` is the one Undo would take back, and whether it was.
-    pub fn state_of(&self, change: u64) -> (bool, bool) {
+    /// The change Undo would take back, and those already undone.
+    pub fn marks(&self) -> (Option<u64>, Vec<u64>) {
         let _guard = lock(&LOCK);
         let file = self.load();
-        (file.history.last().is_some_and(|e| e.change == change), file.undone.contains(&change))
+        (file.history.last().map(|e| e.change), file.undone)
     }
 
     /// Make `next` the look, keeping the one before. No difference, no change.
-    fn apply(&self, file: &mut File, next: Current, line: Option<Line>) -> Result<Done, Fail> {
+    fn apply(&self, file: &mut File, mut next: Current, line: Option<Line>) -> Result<Done, Fail> {
         let before = self.current(file);
         let changed = words(&Self::shown(&before).0, &effective(&next.look));
         if changed.is_empty() {
@@ -193,6 +213,13 @@ impl Looks {
                 self.store(file)?;
             }
             return Ok(Done { rev: file.rev, ..Done::default() });
+        }
+        // A change with a line in a chat is the agent's.
+        next.agent = line.is_some();
+        if !next.agent {
+            file.last_own = Some(next.look.clone());
+        } else if !before.agent {
+            file.last_own = Some(before.look.clone());
         }
         file.rev += 1;
         let mut touched: Vec<Line> = file.history.last().and_then(|e| e.line.clone()).into_iter().collect();
@@ -213,46 +240,49 @@ impl Looks {
         let base = match (partial, Self::shown(&current)) {
             (false, _) => super::standard(),
             (true, (standard, true)) => standard,
-            (true, _) => current.look,
+            (true, _) => current.look.clone(),
         };
         let look = merged(&base, changes)?;
-        let pairs = unreadable(&effective(&look));
-        if !pairs.is_empty() {
+        // Back to the standard look is never refused.
+        let reset = !partial && changes.as_object().is_some_and(|c| c.is_empty());
+        let pairs = worsened(&Self::shown(&current).0, &effective(&look));
+        if !reset && !pairs.is_empty() {
             return Err(Refusal::Unreadable(pairs).into());
         }
-        self.apply(&mut file, Current { look, name: None, id: None }, line)
+        self.apply(&mut file, Current { look, name: None, id: None, agent: false }, line)
     }
 
-    /// (id, name, ready-made, look): the ready-made looks, then the saved ones.
+    /// (id, name, ready-made, look): the ready-made looks, the user's own
+    /// last one, then the saved ones.
     fn all(file: &File) -> Vec<(String, String, bool, Value)> {
         let ready = ready::all().into_iter().map(|(id, name, look)| (id.to_string(), name.to_string(), true, look));
+        let last = file.last_own.iter().map(|look| (LAST_ID.to_string(), LAST_NAME.to_string(), false, look.clone()));
         let own = file.own.iter().map(|o| (o.id.clone(), o.name.clone(), false, o.look.clone()));
-        ready.chain(own).collect()
+        ready.chain(last).chain(own).collect()
     }
 
     pub fn list(&self) -> Value {
         let _guard = lock(&LOCK);
-        let all = Self::all(&self.load());
+        let file = self.load();
+        let active = Self::shown(&self.current(&file)).0;
         Value::Array(
-            all.into_iter()
+            Self::all(&file)
+                .into_iter()
+                .filter(|(id, .., look)| id != LAST_ID || effective(look) != active)
                 .map(|(id, name, ready, look)| json!({ "id": id, "name": name, "readyMade": ready, "look": effective(&look) }))
                 .collect(),
         )
     }
 
+    /// A look from the list: never refused for readability.
     pub fn use_look(&self, id: &str, line: Option<Line>) -> Result<(Done, String), Fail> {
         let _guard = lock(&LOCK);
         let mut file = self.load();
-        let (id, name, ready, look) = Self::all(&file)
+        let (id, name, _, look) = Self::all(&file)
             .into_iter()
             .find(|l| l.0 == id)
             .ok_or_else(|| Fail::No("There is no look with that id.".into()))?;
-        // The standard look is always there, whatever it scores.
-        let pairs = unreadable(&effective(&look));
-        if !ready && !pairs.is_empty() {
-            return Err(Refusal::Unreadable(pairs).into());
-        }
-        let done = self.apply(&mut file, Current { look, name: Some(name.clone()), id: Some(id) }, line)?;
+        let done = self.apply(&mut file, Current { look, name: Some(name.clone()), id: Some(id), agent: false }, line)?;
         Ok((done, name))
     }
 
@@ -273,23 +303,30 @@ impl Looks {
         file.undone.drain(..extra);
         let mut touched: Vec<Line> = entry.line.into_iter().collect();
         touched.extend(file.history.last().and_then(|e| e.line.clone()));
+        if !entry.before.agent {
+            file.last_own = Some(entry.before.look.clone());
+        }
         file.current = Some(entry.before);
         self.store(&mut file)?;
         Ok(Done { rev: file.rev, changed, change: None, touched })
     }
 
     fn name(file: &File, name: &str, but: Option<&str>) -> Result<(String, Option<usize>), Fail> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > NAME_CHARS || name.chars().any(char::is_control) {
+        if name.chars().any(unseen) {
+            return Err(Fail::No("A look's name cannot hold invisible characters.".into()));
+        }
+        // Every kind of space counts as one normal one.
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() || name.chars().count() > NAME_CHARS {
             return Err(Fail::No(format!("A look's name has 1 to {NAME_CHARS} characters.")));
         }
         let lower = name.to_lowercase();
         let taken = |n: &str| n.to_lowercase() == lower;
-        if ready::all().iter().any(|(_, n, _)| taken(n)) {
-            return Err(Fail::No(format!("{name} is the name of a ready-made look.")));
+        if ready::all().iter().any(|(_, n, _)| taken(n)) || taken(LAST_NAME) {
+            return Err(Fail::No(format!("{name} is the name of a look the app has itself.")));
         }
         let same = file.own.iter().position(|o| taken(&o.name) && Some(o.id.as_str()) != but);
-        Ok((name.to_string(), same))
+        Ok((name, same))
     }
 
     /// Save the look on screen. Answers `{id, name, rev}`.
@@ -354,6 +391,18 @@ impl Looks {
     }
 }
 
+/// Control characters, line separators, and the characters that show nothing or
+/// turn the direction of text (Unicode's default-ignorable ones and the blank
+/// braille pattern).
+fn unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(u32::from(c),
+            0xAD | 0x34F | 0x61C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
+            | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0x2800 | 0x3164
+            | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x110BD | 0x110CD
+            | 0x13430..=0x1345F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,14 +416,16 @@ mod tests {
     }
 
     #[test]
-    fn appearance_is_used_until_a_change_and_stays_untouched() {
+    fn appearance_is_converted_once_and_stays_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let l = looks(dir.path());
         let set = |v: Value| crate::settings::set(dir.path(), &l.key, "appearance", v).unwrap();
         set(json!(r##"{"accent":"#2f6bff","motion":false}"##));
         assert_eq!(l.get()["look"]["colors"]["accent"], "#2f6bff");
         assert_eq!(l.get()["rev"], 0);
-        assert!(!path(dir.path()).exists(), "reading writes nothing");
+        // Stored by that first call: a later write no longer counts.
+        set(json!(r##"{"accent":"#000000"}"##));
+        assert_eq!(l.get()["look"]["colors"]["accent"], "#2f6bff");
         l.set(&json!({ "corners": 6 }), true, None).unwrap();
         set(json!(r##"{"accent":"#00b37a"}"##));
         assert_eq!(l.get()["look"]["colors"]["accent"], "#2f6bff");
@@ -400,14 +451,14 @@ mod tests {
             changes.push(done.change.unwrap());
         }
         assert!(changes.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(l.state_of(changes[24]), (true, false));
+        assert_eq!(l.marks(), (Some(changes[24]), vec![]));
         assert!(matches!(l.undo(Some(changes[23])), Err(Fail::No(_))), "an old Undo throws nothing away");
         for _ in 0..20 {
             l.undo(None).unwrap();
         }
         assert!(l.undo(None).is_err());
         assert_eq!(corners(&l), 5);
-        assert_eq!(l.state_of(changes[24]), (false, true));
+        assert!(l.marks().1.contains(&changes[24]));
         assert!(l.get()["rev"].as_u64().unwrap() > changes[24], "rev only goes up");
     }
 
@@ -419,7 +470,8 @@ mod tests {
             assert!(matches!(l.set(&bad, true, None), Err(Fail::Refused(_))), "{bad}");
         }
         assert_eq!(l.set(&json!({ "corners": 0 }), true, None).unwrap().change, None);
-        assert!(!path(dir.path()).exists());
+        assert_eq!(l.marks(), (None, vec![]));
+        assert_eq!(l.get()["rev"], 0);
     }
 
     #[test]
@@ -450,7 +502,63 @@ mod tests {
             l.save(&format!("look {i}"), false).unwrap();
         }
         assert!(l.save("one more", false).unwrap_err().sentence().contains("50 saved looks"));
+        // Five ready-made, the user's own last one differs from nothing here.
         assert_eq!(l.list().as_array().unwrap().len(), 5 + SAVED);
+    }
+
+    #[test]
+    fn the_users_own_last_look_is_never_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = looks(dir.path());
+        let line = || Some(Line { chat_id: "c".into(), message_id: "m".into(), action_id: "a".into() });
+        let last = |l: &Looks| l.list().as_array().unwrap().iter().find(|e| e["id"] == LAST_ID).cloned();
+        l.set(&json!({ "corners": 7 }), true, None).unwrap();
+        assert_eq!(last(&l), None, "it is the look on screen");
+        for i in 0..25 {
+            l.set(&json!({ "corners": 8 + i % 10 }), true, line()).unwrap();
+        }
+        let kept = last(&l).unwrap();
+        assert_eq!((&kept["name"], &kept["readyMade"], &kept["look"]["corners"]), (&json!(LAST_NAME), &json!(false), &json!(7)));
+        l.use_look(LAST_ID, None).unwrap();
+        assert_eq!((corners(&l), last(&l)), (json!(7), None));
+        // Before the agent's first change there may be no change by hand at all.
+        let dir = tempfile::tempdir().unwrap();
+        let l = looks(dir.path());
+        l.use_look("night", line()).unwrap();
+        assert_eq!(last(&l).unwrap()["look"], super::super::standard());
+        l.undo(None).unwrap();
+        assert_eq!(last(&l), None);
+        assert!(l.save("your  LAST look", false).is_err());
+    }
+
+    #[test]
+    fn a_weak_pair_on_screen_refuses_nothing_and_listed_looks_are_never_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = looks(dir.path());
+        crate::settings::set(dir.path(), &l.key, "appearance", json!(r##"{"brand":"#9fd3ff"}"##)).unwrap();
+        l.set(&json!({ "corners": 5 }), true, None).unwrap();
+        let refused = l.set(&json!({ "colors": { "faint": "#999999" } }), true, None);
+        assert!(matches!(refused, Err(Fail::Refused(Refusal::Unreadable(_)))));
+        for id in ["sunflower", "harbour", "meadow"] {
+            l.use_look(id, None).unwrap();
+            l.set(&json!({ "frame": 3 }), true, None).unwrap();
+            l.undo(None).unwrap();
+        }
+        l.save("Meadow too", false).unwrap();
+        l.set(&json!({}), false, None).unwrap();
+        assert_eq!(l.get()["look"], super::super::standard());
+    }
+
+    #[test]
+    fn names_that_could_pass_for_another_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = looks(dir.path());
+        for name in ["Standard\u{a0}look", "standard \u{3000} LOOK", "Ni\u{200b}ght", "\u{200e}", "a\u{202e}b", "a\u{2028}b", "a\tb", "x\u{e0041}", "\u{2800}"] {
+            assert!(l.save(name, false).is_err(), "{name:?}");
+        }
+        assert_eq!(l.save("\u{2003}Do\u{a0}\u{a0}mu ", false).unwrap()["name"], "Do mu");
+        assert!(l.save("do MU", false).is_err());
+        assert!(l.save("Zażółć 🎨", false).is_ok());
     }
 
     #[test]

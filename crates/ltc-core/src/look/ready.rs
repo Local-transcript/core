@@ -111,8 +111,9 @@ mod tests {
         assert_eq!(all.len(), 5);
         for (id, _, look) in &all {
             assert_eq!(&effective(look), look, "{id}");
-            // As the contract has it, the earlier presets fail one pair: their
-            // tinted `wash` brings the standard, pale `faint` into the check.
+            // The earlier presets keep today's colours: their tinted `wash` puts
+            // the standard, pale `faint` below 4.5:1. Such a pair refuses nothing
+            // while a change leaves it alone.
             let failing: Vec<(String, String)> = unreadable(look).iter().map(|p| (p.text.to_string(), p.on.to_string())).collect();
             let expected = if ["standard", "night"].contains(id) { vec![] } else { vec![("faint".to_string(), "wash".to_string())] };
             assert_eq!(failing, expected, "{id}");

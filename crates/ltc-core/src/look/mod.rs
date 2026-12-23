@@ -115,4 +115,4 @@ mod methods;
 mod ready;
 pub(crate) mod store;
 
-pub(crate) use check::{effective, merged, unreadable, words, Refusal};
+pub(crate) use check::{effective, merged, unreadable, words, worsened, Refusal};

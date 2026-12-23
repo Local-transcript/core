@@ -247,29 +247,72 @@ const PAIRS: &[(&str, &str)] = &[
 /// Only while dots are on.
 const DOT_PAIRS: &[(&str, &str)] = &[("onBrand", "dots"), ("text", "dotsQuiet")];
 
+/// One required pair of an [`effective`] look.
+struct Judged {
+    text: &'static str,
+    on: &'static str,
+    /// The colours it is made of.
+    colours: Vec<String>,
+    ratio: f64,
+    /// Both colours are the standard ones: never refused.
+    standard: bool,
+}
+
+/// The required pairs of an [`effective`] look, in table order.
+fn judged(look: &Value) -> Vec<Judged> {
+    let colour = |name: &str| look["colors"][name].as_str().unwrap_or("#000000").to_string();
+    let standard = |names: &[&str]| names.iter().all(|name| COLOURS.iter().any(|(n, v)| n == name && *v == colour(name)));
+    let dots = look["dots"] == true;
+    let mut out: Vec<Judged> = PAIRS
+        .iter()
+        .chain(DOT_PAIRS.iter().filter(|_| dots))
+        .map(|&(text, on)| Judged {
+            text,
+            on,
+            colours: vec![colour(text), colour(on)],
+            ratio: ratio(rgb(&colour(text)), rgb(&colour(on))),
+            standard: standard(&[text, on]),
+        })
+        .collect();
+    // The recording screen: accent dots at 55 % behind the text on the bar.
+    if dots {
+        let behind = mix(rgb(&colour("accent")), rgb(&colour("bar")), 0.55);
+        out.push(Judged {
+            text: "onBar",
+            on: "dots",
+            colours: vec![colour("onBar"), colour("accent"), colour("bar")],
+            ratio: ratio(rgb(&colour("onBar")), behind),
+            standard: standard(&["onBar", "accent", "bar"]),
+        });
+    }
+    out
+}
+
+fn failing(j: &Judged) -> Pair {
+    Pair { text: j.text.into(), on: j.on.into(), ratio: (j.ratio * 100.0).floor() / 100.0 }
+}
+
 /// The pairs of an [`effective`] look below 4.5:1. A pair is skipped only if
 /// both of its colours are the standard ones.
 pub(crate) fn unreadable(look: &Value) -> Vec<Pair> {
-    let colour = |name: &str| look["colors"][name].as_str().unwrap_or("#000000").to_string();
-    let standard = |name: &str| COLOURS.iter().any(|(n, v)| *n == name && *v == colour(name));
-    let dots = look["dots"] == true;
-    let mut out = Vec::new();
-    let mut judge = |text: &str, on: &str, r: f64| {
-        if r < NEEDED {
-            out.push(Pair { text: text.into(), on: on.into(), ratio: (r * 100.0).floor() / 100.0 });
-        }
-    };
-    for (text, on) in PAIRS.iter().chain(DOT_PAIRS.iter().filter(|_| dots)) {
-        if !(standard(text) && standard(on)) {
-            judge(text, on, ratio(rgb(&colour(text)), rgb(&colour(on))));
-        }
-    }
-    // The recording screen: accent dots at 55 % behind the text on the bar.
-    if dots && !(standard("onBar") && standard("accent") && standard("bar")) {
-        let behind = mix(rgb(&colour("accent")), rgb(&colour("bar")), 0.55);
-        judge("onBar", "dots", ratio(rgb(&colour("onBar")), behind));
-    }
-    out
+    judged(look).iter().filter(|j| !j.standard && j.ratio < NEEDED).map(failing).collect()
+}
+
+/// What refuses the change from `before` to `after`: a pair the change alters
+/// (one of its colours, or dots switched on) that is then below 4.5:1 and not
+/// better than it was. A weak pair that is already on screen refuses nothing.
+pub(crate) fn worsened(before: &Value, after: &Value) -> Vec<Pair> {
+    let was = judged(before);
+    judged(after)
+        .iter()
+        .filter(|j| !j.standard && j.ratio < NEEDED)
+        .filter(|j| match was.iter().find(|w| (w.text, w.on) == (j.text, j.on)) {
+            Some(w) => w.colours != j.colours && j.ratio <= w.ratio,
+            // A dot pair that was not there.
+            None => true,
+        })
+        .map(failing)
+        .collect()
 }
 
 // ------------------------------------------------------------------- words
@@ -337,6 +380,24 @@ mod tests {
         let pale = merged(&look, &json!({ "colors": { "dots": "#101010" } })).unwrap();
         assert_eq!(unreadable(&pale).len(), 1);
         assert_eq!(unreadable(&merged(&pale, &json!({ "dots": false })).unwrap()), []);
+    }
+
+    #[test]
+    fn only_a_pair_the_change_makes_no_better_refuses() {
+        let with = |base: &Value, changes: Value| merged(base, &changes).unwrap();
+        // Already weak (as after converting an earlier preset).
+        let weak = with(&standard(), json!({ "colors": { "wash": "#f5fbff" } }));
+        assert_eq!(unreadable(&weak).len(), 1);
+        assert_eq!(worsened(&weak, &with(&weak, json!({ "corners": 5 }))), []);
+        // Weaker or the same is refused, better is not, even below 4.5.
+        assert_eq!(worsened(&weak, &with(&weak, json!({ "colors": { "faint": "#999999" } }))).len(), 4);
+        let better = with(&weak, json!({ "colors": { "faint": "#807d86" } }));
+        assert!(unreadable(&better).iter().any(|p| p.on == "wash"));
+        assert_eq!(worsened(&weak, &better), []);
+        // Switching dots on alters the dot pairs.
+        let off = with(&standard(), json!({ "dots": false, "colors": { "dots": "#101010" } }));
+        assert_eq!(worsened(&standard(), &off), []);
+        assert_eq!(worsened(&off, &with(&off, json!({ "dots": true })))[0].on, "dots");
     }
 
     #[test]
