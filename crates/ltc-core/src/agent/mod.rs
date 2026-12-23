@@ -14,9 +14,10 @@ pub(crate) mod service;
 pub(crate) struct Detection {
     pub found: bool,
     pub version: Option<String>,
-    /// Found, and it has every restriction option the core needs.
+    /// Found, it has every restriction option the core needs, and nothing in
+    /// the agent's own files would go past them.
     pub usable: bool,
-    /// `not-found` | `too-old` | `error`
+    /// `not-found` | `too-old` | `error` | `blocked-settings` | `blocked-company`
     pub problem: Option<&'static str>,
     /// The sentence for people that goes with `problem`.
     pub help: Option<String>,

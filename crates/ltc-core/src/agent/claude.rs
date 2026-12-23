@@ -4,6 +4,11 @@
 //! stream's start message must confirm that no tool and no MCP server is there.
 //! The program is never run with fewer restrictions: an install that lacks one
 //! of them is refused.
+//!
+//! Claude Code's own files can still add an `env` block past all of this: while
+//! one is there, no reply is started ([`files`]).
+
+mod files;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -72,16 +77,33 @@ impl Agent for ClaudeCode {
         "Messages go to Anthropic through your own Claude account. Claude Code adds basic details such as the folder path, system version, date, a device id and a note identifying your account. If a company manages Claude Code, its rules still apply and it can see messages. Your meetings are not shared."
     }
     fn detect(&self) -> Detection {
-        detect_at(find())
+        detect_at(find(), &Setup::real())
     }
     fn run(&self, turn: Turn, stop: Arc<AtomicBool>, on_step: &mut dyn FnMut(Step)) -> End {
         match find() {
-            Some(bin) => run_at(&bin, turn, &stop, on_step),
+            Some(bin) => run_at(&bin, &Setup::real(), turn, &stop, on_step),
             None => End::Failed(NOT_FOUND.into()),
         }
     }
     fn forget(&self, chat_dir: &Path) -> Result<(), String> {
         forget_at(find(), chat_dir)
+    }
+}
+
+/// What a reply process will see: its variables, and the company rules folder.
+struct Setup {
+    env: BTreeMap<OsString, OsString>,
+    company: PathBuf,
+}
+
+impl Setup {
+    /// Only tests build another one.
+    fn real() -> Self {
+        Self { env: child_env(), company: files::COMPANY_DIR.into() }
+    }
+
+    fn blocked(&self) -> Option<files::Blocked> {
+        files::check(&self.env, &self.company)
     }
 }
 
@@ -115,7 +137,20 @@ fn runnable(path: PathBuf) -> PathBuf {
     path
 }
 
-fn detect_at(bin: Option<PathBuf>) -> Detection {
+/// Version and help checks, then a fresh look at [`files`].
+fn detect_at(bin: Option<PathBuf>, setup: &Setup) -> Detection {
+    let mut detection = detect_program(bin);
+    if detection.usable {
+        if let Some(blocked) = setup.blocked() {
+            detection.usable = false;
+            detection.problem = Some(blocked.problem);
+            detection.help = Some(blocked.help);
+        }
+    }
+    detection
+}
+
+fn detect_program(bin: Option<PathBuf>) -> Detection {
     let problem = |found, version, problem, help: &str| Detection {
         found,
         version,
@@ -206,6 +241,8 @@ enum Failure {
     NotSignedIn,
     Limit,
     SessionGone,
+    /// The reply had a part that is not text or thinking, such as a tool use.
+    NotText,
     Other,
 }
 
@@ -225,6 +262,9 @@ impl Failure {
             Failure::SessionGone => {
                 "Claude Code no longer has this conversation. Start a new chat.".into()
             }
+            Failure::NotText => format!(
+                "Claude Code (version {version}) used something other than text, such as a web search, so the reply was stopped."
+            ),
             Failure::Other => format!("Claude Code (version {version}) could not finish the reply."),
         }
     }
@@ -266,6 +306,9 @@ impl Stream {
         // Lines that are not understood are skipped; without a result the
         // reply fails anyway.
         let Ok(msg) = serde_json::from_str::<Value>(line) else { return Ok(()) };
+        if !text_only(&msg) {
+            return Err(Failure::NotText);
+        }
         if self.result.is_some() {
             return Ok(());
         }
@@ -342,7 +385,24 @@ impl Stream {
     }
 }
 
-fn run_at(bin: &Path, turn: Turn, stop: &AtomicBool, on_step: &mut dyn FnMut(Step)) -> End {
+/// Second net: every content block the program reports, started in the stream or
+/// listed in a whole message, is text or thinking.
+fn text_only(msg: &Value) -> bool {
+    let allowed = |block: &Value| {
+        matches!(block["type"].as_str(), Some("text" | "thinking" | "redacted_thinking"))
+    };
+    match msg["type"].as_str() {
+        Some("stream_event") if msg["event"]["type"] == "content_block_start" => {
+            allowed(&msg["event"]["content_block"])
+        }
+        Some("assistant" | "user") => {
+            msg["message"]["content"].as_array().is_none_or(|blocks| blocks.iter().all(allowed))
+        }
+        _ => true,
+    }
+}
+
+fn run_at(bin: &Path, setup: &Setup, turn: Turn, stop: &AtomicBool, on_step: &mut dyn FnMut(Step)) -> End {
     let stopped = || stop.load(Ordering::SeqCst);
     if stopped() {
         return End::Stopped;
@@ -360,8 +420,13 @@ fn run_at(bin: &Path, turn: Turn, stop: &AtomicBool, on_step: &mut dyn FnMut(Ste
     if cfg!(windows) && batch {
         args.iter_mut().for_each(|a| *a = a.replace(['\r', '\n'], " "));
     }
-    let mut cmd = program(bin);
+    let mut cmd = program_with(bin, setup.env.clone());
     cmd.args(args).current_dir(&turn.chat_dir).stdin(Stdio::piped());
+    // Looked at again for every reply, right before the process starts, with
+    // the very variables it gets.
+    if let Some(blocked) = setup.blocked() {
+        return End::Failed(blocked.help);
+    }
     let Ok(mut tree) = ProcTree::spawn(cmd) else {
         return End::Failed("Claude Code could not be started.".into());
     };
@@ -515,11 +580,21 @@ fn kept(name: &str, windows: bool) -> bool {
 
 /// Every check, reply and purge starts here.
 fn program(bin: &Path) -> Command {
+    program_with(bin, child_env())
+}
+
+/// The variables the program gets.
+fn child_env() -> BTreeMap<OsString, OsString> {
     let mut env: BTreeMap<OsString, OsString> = std::env::vars_os()
-        .filter(|(name, _)| name.to_str().is_some_and(|n| kept(n, cfg!(windows))))
+        .filter(|(name, value)| {
+            name.to_str().is_some_and(|n| {
+                // Set but empty would make Claude Code look in the chat folder.
+                kept(n, cfg!(windows)) && !(value.is_empty() && n.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"))
+            })
+        })
         .collect();
     // Inside an AppImage the bundle's own paths are taken out again.
-    for (name, value) in crate::proc::command(bin).get_envs() {
+    for (name, value) in crate::proc::command("claude").get_envs() {
         if env.contains_key(name) {
             match value {
                 Some(value) => env.insert(name.to_owned(), value.to_owned()),
@@ -527,6 +602,10 @@ fn program(bin: &Path) -> Command {
             };
         }
     }
+    env
+}
+
+fn program_with(bin: &Path, env: BTreeMap<OsString, OsString>) -> Command {
     let mut cmd = Command::new(bin);
     cmd.env_clear().envs(env).stdout(Stdio::piped()).stderr(Stdio::piped());
     no_window(&mut cmd);
@@ -828,6 +907,28 @@ mod tests {
     }
 
     #[test]
+    fn any_part_that_is_not_text_or_thinking_ends_the_reply() {
+        let start = |kind: &str| {
+            format!(r#"{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"{kind}"}}}}}}"#)
+        };
+        let message = |role: &str, kind: &str| {
+            format!(r#"{{"type":"{role}","message":{{"content":[{{"type":"text","text":"Hel"}},{{"type":"{kind}"}}]}}}}"#)
+        };
+        for kind in ["text", "thinking", "redacted_thinking"] {
+            assert_eq!(feed(&[INIT, &start(kind), DELTA, &message("assistant", kind), RESULT]).1, Ok(()), "{kind}");
+        }
+        for kind in ["tool_use", "server_tool_use", "web_search_tool_result", "tool_result", "mcp_tool_use", "something_new"] {
+            for line in [start(kind), message("assistant", kind), message("user", kind)] {
+                let (_, broken, _) = feed(&[INIT, DELTA, &line, RESULT]);
+                assert_eq!(broken, Err(Failure::NotText), "{line}");
+                // Also when it only comes after the result.
+                assert_eq!(feed(&[INIT, RESULT, &line]).1, Err(Failure::NotText), "{line}");
+            }
+        }
+        assert!(Failure::NotText.sentence("9.9.9").contains("9.9.9"));
+    }
+
+    #[test]
     fn every_option_must_be_listed() {
         let help: String = REQUIRED_OPTIONS.iter().map(|o| format!("  {o} <x>   text\n")).collect();
         assert!(missing_options(&help).is_empty());
@@ -900,6 +1001,16 @@ mod tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
 
+        /// Home and company folder inside `dir`: no test looks at the real ones.
+        fn setup(dir: &Path) -> Setup {
+            let mut env = child_env();
+            env.remove(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR"));
+            for home in ["HOME", "USERPROFILE"] {
+                env.insert(home.into(), dir.join("home").into());
+            }
+            Setup { env, company: dir.join("company") }
+        }
+
         /// A fake `claude`: a shell script in its own temp folder.
         struct Fake {
             dir: tempfile::TempDir,
@@ -927,7 +1038,21 @@ mod tests {
                     system_prompt: "line one\nline two".into(),
                     session: Some("s-0".into()),
                 };
-                run_at(&self.bin, turn, stop, on_step)
+                run_at(&self.bin, &self.setup(), turn, stop, on_step)
+            }
+
+            fn setup(&self) -> Setup {
+                setup(self.dir.path())
+            }
+
+            fn detect(&self) -> Detection {
+                detect_at(Some(self.bin.clone()), &self.setup())
+            }
+
+            fn write(&self, relative: &str, text: &str) {
+                let path = self.dir.path().join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
             }
 
             fn steps(&self) -> (Vec<Step>, End) {
@@ -1045,16 +1170,60 @@ mod tests {
                      --help) cat <<'END'\n{help}END\n;; *) exit 1;; esac"
                 )
             };
-            let good = detect_at(Some(Fake::new(&script(&help)).bin.clone()));
+            let good = Fake::new(&script(&help)).detect();
             assert!(good.usable && good.found && good.problem.is_none(), "{good:?}");
             assert_eq!(good.version.as_deref(), Some("1.2.3"));
             let fake = Fake::new(&script("  --tools  text\n"));
-            let old = detect_at(Some(fake.bin.clone()));
+            let old = fake.detect();
             assert_eq!((old.usable, old.problem), (false, Some("too-old")));
             let fake = Fake::new("exit 3");
-            assert_eq!(detect_at(Some(fake.bin.clone())).problem, Some("error"));
-            let none = detect_at(None);
+            assert_eq!(fake.detect().problem, Some("error"));
+            let none = detect_at(None, &fake.setup());
             assert_eq!((none.found, none.problem), (false, Some("not-found")));
+        }
+
+        #[test]
+        fn a_block_in_a_file_stops_detect_and_every_reply_before_it_starts() {
+            let help: String = REQUIRED_OPTIONS.iter().map(|o| format!("  {o}  text\n")).collect();
+            for (file, problem) in [
+                ("home/.claude.json", files::SETTINGS),
+                ("company/managed-settings.json", files::COMPANY),
+                ("company/managed-settings.d/a.json", files::COMPANY),
+            ] {
+                let fake = Fake::new(&format!(
+                    "case \"$1\" in --version) echo '1.2.3 (Claude Code)';; --help) cat <<'END'\n{help}END\n;; \
+                     *) : > \"$D/started\"\n{}\n{}\n{};; esac",
+                    echo(INIT),
+                    echo(DELTA),
+                    echo(RESULT)
+                ));
+                assert!(fake.detect().usable);
+                fake.write(file, r#"{"env":{"NAME-5150":"value-5150"}}"#);
+                let d = fake.detect();
+                assert_eq!((d.found, d.usable, d.problem), (true, false, Some(problem)), "{file}");
+                assert_eq!(d.version.as_deref(), Some("1.2.3"));
+                let sentence = d.help.unwrap();
+                assert!(sentence.contains("`env`") && !sentence.contains("5150"), "{sentence}");
+                let (steps, end) = fake.steps();
+                assert_eq!((steps.len(), end), (0, End::Failed(sentence)), "{file}");
+                assert!(!fake.dir.path().join("started").exists(), "{file}");
+                // An empty block is fine again.
+                fake.write(file, r#"{"env":{}}"#);
+                assert_eq!(fake.steps().1, End::Done, "{file}");
+                assert!(fake.dir.path().join("started").exists());
+            }
+        }
+
+        #[test]
+        fn a_search_in_the_stream_ends_the_program() {
+            let search = r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use"}}}"#;
+            let fake = Fake::new(&format!(
+                "sleep 60 &\necho $$ $! > \"$D/pids\"\n{}\n{}\nwait",
+                echo(INIT),
+                echo(search)
+            ));
+            assert_eq!(fake.steps().1, End::Failed(Failure::NotText.sentence("9.9.9")));
+            fake.assert_all_gone();
         }
 
         #[test]
