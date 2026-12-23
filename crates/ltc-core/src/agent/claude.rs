@@ -121,6 +121,9 @@ impl Agent for ClaudeCode {
     }
 }
 
+const COMPANY_SERVERS: &str = "Look changes are not available on this computer: your company sets which tool servers Claude Code may use. The reply is text only.";
+const COMPANY_DENIES: &str = "Look changes are not available in this reply: Claude Code did not offer this app's look actions. A rule of your company for Claude Code may block them.";
+
 /// What a reply process will see: its variables, and the company rules folder.
 struct Setup {
     env: BTreeMap<OsString, OsString>,
@@ -445,6 +448,8 @@ struct Stream {
     result: Option<Result<(), Failure>>,
     /// The look actions are offered.
     actions: bool,
+    /// The program left out actions that were offered. Told once.
+    withheld: bool,
     /// The program's last request, to be answered.
     request: Option<actions::Request>,
 }
@@ -477,17 +482,26 @@ impl Stream {
                     .map(|v| v.chars().take(40).collect())
                     .or(self.version.take());
                 let empty = |key: &str| msg[key].as_array().is_some_and(Vec::is_empty);
+                // With actions offered: nothing but our tools and our server.
+                // Fewer is as restricted: a company rule took some away.
                 let ours = || {
                     let wanted = actions::tools();
-                    let tools = msg["tools"]
-                        .as_array()
-                        .is_some_and(|t| t.len() == wanted.len() && wanted.iter().all(|w| t.iter().any(|v| v == w.as_str())));
-                    let servers = msg["mcp_servers"].as_array().is_some_and(|s| {
-                        s.len() == 1 && s[0]["name"] == actions::SERVER && s[0]["status"] == "connected"
-                    });
-                    tools && servers
+                    let tools = msg["tools"].as_array()?;
+                    let servers = msg["mcp_servers"].as_array()?;
+                    let only = tools.iter().all(|t| wanted.iter().any(|w| t == w.as_str()))
+                        && servers.len() <= 1
+                        && servers.iter().all(|s| s["name"] == actions::SERVER);
+                    let all = wanted.iter().all(|w| tools.iter().any(|t| t == w.as_str()))
+                        && servers.iter().any(|s| s["status"] == "connected");
+                    only.then_some(all)
                 };
-                let restricted = if self.actions { ours() } else { empty("tools") && empty("mcp_servers") };
+                let restricted = if self.actions {
+                    let all = ours();
+                    self.withheld = all == Some(false);
+                    all.is_some()
+                } else {
+                    empty("tools") && empty("mcp_servers")
+                };
                 if !restricted {
                     self.accepted = false;
                     return Err(Failure::Unrestricted);
@@ -600,8 +614,13 @@ fn run_at(
         return End::Failed(Failure::SessionGone.sentence(""));
     }
 
-    let mut args = run_args(&turn.system_prompt, turn.session.as_deref());
-    if turn.look {
+    // A company file with its own tool servers takes over: Claude Code then
+    // ends without sending anything if it is also given ours.
+    let taken = turn.look.is_some() && setup.company.join("managed-mcp.json").try_exists().unwrap_or(true);
+    let instructions = turn.look.as_ref().filter(|_| !taken);
+    let look = instructions.is_some();
+    let mut args = run_args(instructions.unwrap_or(&turn.system_prompt), turn.session.as_deref());
+    if look {
         args.extend(actions::args());
     }
     // Windows batch files (npm installs) cannot take line breaks in an argument.
@@ -624,7 +643,7 @@ fn run_at(
     // With actions offered, stdin stays open for the answers to the program's
     // requests. Dropping `input` closes it.
     let (tx_input, rx_input) = mpsc::channel::<String>();
-    let first = if turn.look { actions::user_message(&turn.text) + "\n" } else { turn.text };
+    let first = if look { actions::user_message(&turn.text) + "\n" } else { turn.text };
     let mut input = tx_input.send(first).is_ok().then_some(tx_input);
     if let Some(mut pipe) = tree.child.stdin.take() {
         // A thread: the program may not read.
@@ -636,7 +655,7 @@ fn run_at(
             }
         });
     }
-    if !turn.look {
+    if !look {
         input = None;
     }
     let stderr = tree.child.stderr.take().map(tail);
@@ -659,7 +678,10 @@ fn run_at(
         });
     }
 
-    let mut stream = Stream { actions: turn.look, ..Stream::default() };
+    if taken {
+        let _ = act(Call::Unavailable { why: COMPANY_SERVERS });
+    }
+    let mut stream = Stream { actions: look, ..Stream::default() };
     // Set when the core ends the reply over an action.
     let mut ended: Option<String> = None;
     let mut result_at: Option<Instant> = None;
@@ -680,6 +702,9 @@ fn run_at(
                     idle = false;
                     if let Err(failure) = stream.line(&line, on_step) {
                         break Some(failure);
+                    }
+                    if std::mem::take(&mut stream.withheld) {
+                        let _ = act(Call::Unavailable { why: COMPANY_DENIES });
                     }
                     if let Some(request) = stream.request.take().filter(|_| !stopped()) {
                         let answer = match request {
@@ -1175,14 +1200,21 @@ mod tests {
         let init = init_with_actions();
         assert_eq!(calls(&[&init]), Ok(vec![]));
         for wrong in [
-            INIT.to_string(),
-            init.replace(r#""mcp__lt__look_get","#, ""),
             init.replace(r#""mcp__lt__look_get""#, r#""Bash""#),
             init.replace(r#""mcp__lt__look_get","#, r#""mcp__lt__look_get","Bash","#),
-            init.replace("connected", "failed"),
             init.replace(r#"[{"name":"lt","status":"connected"}]"#, r#"[{"name":"lt","status":"connected"},{"name":"x","status":"connected"}]"#),
         ] {
             assert_eq!(calls(&[&wrong]), Err(Failure::Unrestricted), "{wrong}");
+        }
+        // Fewer than offered is as restricted, and is noted.
+        for fewer in [
+            INIT.to_string(),
+            init.replace(r#""mcp__lt__look_get","#, ""),
+            init.replace("connected", "failed"),
+        ] {
+            let mut stream = Stream { actions: true, ..Stream::default() };
+            assert_eq!(stream.line(&fewer, &mut |_| {}), Ok(()), "{fewer}");
+            assert!(stream.withheld, "{fewer}");
         }
         // Without actions the same start message is refused, as before.
         assert_eq!(feed(&[&init]).1, Err(Failure::Unrestricted));
@@ -1385,7 +1417,7 @@ mod tests {
                     system_prompt: "line one\nline two".into(),
                     session: Some("s-0".into()),
                     account: Account { folder: PathBuf::new(), id: None },
-                    look: false,
+                    look: None,
                 }
             }
 
@@ -1475,7 +1507,7 @@ mod tests {
                 (Reaction::NotOurs, End::Failed(Failure::NotAllowed.sentence("9.9.9"))),
             ] {
                 let fake = Fake::new(&body);
-                let turn = Turn { look: true, ..fake.turn() };
+                let turn = Turn { look: Some("with looks".into()), ..fake.turn() };
                 let mut seen = Vec::new();
                 let got = run_at(&fake.bin, &fake.setup(), turn, &AtomicBool::new(false), &mut |_| {}, &mut |call| {
                     seen.push(call);
@@ -1484,6 +1516,7 @@ mod tests {
                 assert_eq!((got, seen), (end.clone(), vec![Call::Get]));
                 assert_eq!(fake.read("stdin"), actions::user_message("secret words") + "\n");
                 assert!(fake.read("args").contains(&format!("--allowedTools|{}|", actions::tools().join(","))));
+                assert!(fake.read("args").contains("--system-prompt|with looks|"));
                 if end == End::Done {
                     let answer: Value = serde_json::from_str(&fake.read("answer")).unwrap();
                     let result = &answer["response"]["response"]["mcp_response"]["result"];
@@ -1491,6 +1524,29 @@ mod tests {
                     assert_eq!(result["isError"], false);
                 }
             }
+        }
+
+        /// A company tool-server file: text only, with the reason noted.
+        #[test]
+        fn a_company_tool_server_file_leaves_the_reply_text_only() {
+            let fake = Fake::new(&format!(
+                "cat > \"$D/stdin\"\nprintf '%s|' \"$@\" > \"$D/args\"\n{}\n{}",
+                echo(INIT),
+                echo(RESULT)
+            ));
+            let setup = fake.setup();
+            std::fs::create_dir_all(&setup.company).unwrap();
+            std::fs::write(setup.company.join("managed-mcp.json"), "{}").unwrap();
+            let turn = Turn { look: Some("with looks".into()), ..fake.turn() };
+            let mut seen = Vec::new();
+            let got = run_at(&fake.bin, &setup, turn, &AtomicBool::new(false), &mut |_| {}, &mut |call| {
+                seen.push(call);
+                Reaction::Answer { data: Value::Null, refused: true }
+            });
+            assert_eq!((got, seen), (End::Done, vec![Call::Unavailable { why: COMPANY_SERVERS }]));
+            assert_eq!(fake.read("stdin"), "secret words");
+            let args = fake.read("args");
+            assert!(args.contains("--system-prompt|line one") && !args.contains("--mcp-config"), "{args}");
         }
 
         #[test]
@@ -1678,7 +1734,7 @@ mod tests {
                 system_prompt: "p".into(),
                 session: None,
                 account: account.clone(),
-                look: false,
+                look: None,
             };
             (account, run_at(&fake.bin, setup, turn, &Arc::default(), &mut |_| {}, &mut |_| Reaction::NotOurs))
         }

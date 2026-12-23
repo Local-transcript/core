@@ -23,6 +23,8 @@ use crate::util::{lock, write_atomic};
 
 /// The built-in instruction texts, one file per skill.
 const SKILLS: &[&str] = &[include_str!("skills/about-this-app.md")];
+/// Instead of [`SKILLS`] when the look actions are offered.
+const LOOK_SKILLS: &[&str] = &[include_str!("skills/about-this-app-look.md")];
 
 /// Setting holding the connected agent's id (null = none).
 const SETTING: &str = "agent-connected";
@@ -632,7 +634,11 @@ impl Core {
         chat.updated_at = now;
 
         // Noted before anything else happens: no entry, no message.
-        self.record_network(agent.destination(), &format!("Agent chat ({})", agent.name()), "the message you wrote in the chat")
+        let sent = match look {
+            false => "the message you wrote in the chat",
+            true => "the message you wrote in the chat; if you allow look changes and the agent asks, also the current look and the names of saved looks",
+        };
+        self.record_network(agent.destination(), &format!("Agent chat ({})", agent.name()), sent)
             .await
             .map_err(|e| RpcError::failed(format!("The message was not sent: it could not be noted in the network log. {e}")))?;
         let stopped = || RpcError::failed("The message was not sent: it was stopped.");
@@ -641,6 +647,7 @@ impl Core {
         }
         let chat_dir = files_dir(&data, &chat_id).map_err(RpcError::failed)?;
         save(&data, &mut chat).map_err(RpcError::failed)?;
+        let look = look.then(|| LOOK_SKILLS.join("\n\n"));
         let turn = Turn { chat_dir, text, system_prompt: SKILLS.join("\n\n"), session: chat.session.clone(), account, look };
         let chat = Arc::new(Mutex::new(chat));
         if let Some(r) = lock(&self.agent.state).running.as_mut() {
@@ -837,7 +844,7 @@ mod tests {
             let sent = call(&core, "agent.send", params).await.unwrap();
             finished(&core, &sent["chatId"]).await;
         }
-        assert!(lock(&fake.turns).iter().all(|t| !t.look && t.system_prompt == SKILLS.join("\n\n")));
+        assert!(lock(&fake.turns).iter().all(|t| t.look.is_none() && t.system_prompt == SKILLS.join("\n\n")));
         for bad in [json!("look"), json!([1])] {
             let error = call(&core, "agent.send", json!({ "text": "hi", "can": bad })).await.unwrap_err();
             assert_eq!(error.code, codes::INVALID_PARAMS);
@@ -848,7 +855,7 @@ mod tests {
         let mut events = core.subscribe();
         let sent = call(&core, "agent.send", json!({ "text": "rounder", "can": ["look"] })).await.unwrap();
         finished(&core, &sent["chatId"]).await;
-        assert!(lock(&fake.turns).last().unwrap().look);
+        assert_eq!(lock(&fake.turns).last().unwrap().look, Some(LOOK_SKILLS.join("\n\n")));
         assert_eq!(call(&core, "look.get", json!({})).await.unwrap()["look"]["corners"], 8);
         let mut changed = false;
         while let Ok(e) = events.try_recv() {

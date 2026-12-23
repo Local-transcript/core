@@ -119,12 +119,18 @@ impl Gate {
     /// `allowed` = the user allows look changes, asked right now. `line` is the
     /// chat line a change belongs to.
     pub fn run(&mut self, looks: &Looks, call: Call, allowed: bool, line: Line) -> Outcome {
+        if let Call::Unavailable { why } = call {
+            let note = Note { name: "unavailable", status: Status::Failed, text: why.into(), change: None };
+            let reaction = Reaction::Answer { data: Value::Null, refused: true };
+            return Outcome { reaction, note: Some(note), rev: None, touched: Vec::new() };
+        }
         let (name, not) = match &call {
             Call::Get => ("get", "Look not read"),
             Call::List => ("list", "Look not read"),
             Call::Set { .. } => ("set", "Look not changed"),
             Call::Use { .. } => ("use", "Look not changed"),
             Call::Save { .. } => ("save", "Look not saved"),
+            Call::Unavailable { .. } => unreachable!("answered above"),
         };
         let mut out = Outcome { reaction: Reaction::NotOurs, note: None, rev: None, touched: Vec::new() };
         self.actions += 1;
@@ -142,6 +148,7 @@ impl Gate {
         } else {
             let before = looks.rev();
             let done: Result<Value, Fail> = match call {
+                Call::Unavailable { .. } => unreachable!("answered above"),
                 Call::Get => Ok(looks.get()),
                 Call::List => Ok(looks.list()),
                 Call::Set { changes, partial } => looks.set(&changes, partial, Some(line)).map(|done| self.look(&mut out, name, done)),

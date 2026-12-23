@@ -58,7 +58,9 @@ pub(crate) struct Turn {
     /// The account checked for this message: the reply must use exactly it.
     pub account: Account,
     /// Offer the look actions (the app can show them). Without it: text only.
-    pub look: bool,
+    /// The instructions instead of `system_prompt` when the look actions are
+    /// offered; `None` = text only.
+    pub look: Option<String>,
 }
 
 /// An action of this app that the agent asked for. The adapter has checked
@@ -70,6 +72,8 @@ pub(crate) enum Call {
     Set { changes: serde_json::Value, partial: bool },
     Use { id: String },
     Save { name: String },
+    /// Not an action: the program could not be offered the actions, and why.
+    Unavailable { why: &'static str },
 }
 
 /// What the core says to a [`Call`].
