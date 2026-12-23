@@ -22,6 +22,9 @@ fn fake_agent() -> PathBuf {
     path
 }
 
+/// Processes the clean-ups of all tests ended: (test, process id).
+static KILLS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
 /// One core's folders; the core itself can be stopped and started again.
 struct Core {
     child: Option<Child>,
@@ -135,11 +138,16 @@ impl Core {
 impl Drop for Core {
     fn drop(&mut self) {
         self.kill();
+        if std::thread::panicking() {
+            let pids: Vec<_> = self.prompts().iter().map(|r| r["pid"].clone()).collect();
+            eprintln!("reply processes of this test: {pids:?}\nended by test clean-ups: {:?}", KILLS.lock().unwrap());
+        }
         // A failed test must not leave a sleeping fake behind.
         for run in self.runs() {
             for key in ["pid", "child"] {
                 if let Some(pid) = run[key].as_u64() {
                     if is_our_fake(pid) {
+                        KILLS.lock().unwrap().push((std::thread::current().name().unwrap_or("?").to_string(), pid));
                         kill_pid(pid);
                     }
                 }
@@ -248,7 +256,7 @@ async fn slow(core: &Core, client: &Client, chat: Option<&str>) -> (String, Stri
             assert_eq!(m["state"], "streaming", "{m}");
             let run = runs.last().unwrap();
             let (pid, child) = (run["pid"].as_u64().unwrap(), run["child"].as_u64().expect("the fake started no child"));
-            assert!(alive(pid) && alive(child));
+            assert!(alive(pid) && alive(child), "pid {pid} alive: {}, child {child} alive: {}: {m}", alive(pid), alive(child));
             return (chat, reply, pid, child);
         }
         assert!(Instant::now() < deadline, "no text from the slow reply: {m}");
@@ -350,7 +358,8 @@ async fn only_the_listed_variables_reach_the_agent() {
     let client = core.start().await;
     call(&client, "agent.connect", json!({})).await;
     let (chat, reply) = send(&client, None, "hello").await;
-    assert_eq!(finished(&client, &chat, &reply).await["state"], "done");
+    let m = finished(&client, &chat, &reply).await;
+    assert_eq!(m["state"], "done", "{m}");
     assert_eq!(call(&client, "agent.delete", json!({ "chatId": chat })).await["agentCopyDeleted"], true);
 
     let runs = core.runs();
@@ -391,12 +400,14 @@ async fn a_first_message_stopped_before_any_reply_starts_a_new_session() {
 
     let chat = stopped_early(1).await;
     let (_, next) = send(&client, Some(&chat), "hello").await;
-    assert_eq!(finished(&client, &chat, &next).await["state"], "done");
+    let m = finished(&client, &chat, &next).await;
+    assert_eq!(m["state"], "done", "{m}");
     let runs = core.prompts();
     assert_eq!(value_of(&runs[1], "--resume"), None, "there is no session to continue yet");
     // From here on the chat has one.
     let (_, third) = send(&client, Some(&chat), "hello").await;
-    assert_eq!(finished(&client, &chat, &third).await["state"], "done");
+    let m = finished(&client, &chat, &third).await;
+    assert_eq!(m["state"], "done", "{m}");
     assert!(value_of(core.prompts().last().unwrap(), "--resume").is_some());
 
     // Deleting such a chat still asks the agent to remove what it saved.
@@ -627,7 +638,8 @@ async fn a_reply_left_streaming_by_a_crash_becomes_stopped() {
     assert!(m["text"].as_str().unwrap().contains("slow reply"), "received text is kept: {m}");
     assert_eq!(call(&client, "agent.chat", json!({ "chatId": chat })).await["running"], false);
     let (_, next) = send(&client, Some(&chat), "hello").await;
-    assert_eq!(finished(&client, &chat, &next).await["state"], "done");
+    let m = finished(&client, &chat, &next).await;
+    assert_eq!(m["state"], "done", "{m}");
 }
 
 #[tokio::test]
@@ -671,7 +683,8 @@ async fn disconnect_stops_and_refuses_but_keeps_the_chats() {
     let status = call(&client, "agent.disconnect", json!({})).await;
     assert_eq!(status["connected"], Value::Null, "{status}");
     gone(&[pid, child], Duration::from_secs(2)).await;
-    assert_eq!(finished(&client, &chat, &reply).await["state"], "stopped");
+    let m = finished(&client, &chat, &reply).await;
+    assert_eq!(m["state"], "stopped", "{m}");
     refused(&client, "agent.send", json!({ "text": "hello" })).await;
     refused(&client, "agent.send", json!({ "text": "hello", "chatId": chat })).await;
     assert_eq!(core.prompts().len(), 1);
@@ -743,7 +756,8 @@ async fn crash_garbage_and_tools_fail_the_reply_and_keep_the_chat() {
     }
     let chat = chat.unwrap();
     let (_, reply) = send(&client, Some(&chat), "hello").await;
-    assert_eq!(finished(&client, &chat, &reply).await["state"], "done", "the chat still works");
+    let m = finished(&client, &chat, &reply).await;
+    assert_eq!(m["state"], "done", "the chat still works: {m}");
     assert_eq!(call(&client, "agent.chats", json!({})).await.as_array().unwrap().len(), 1);
     core.shutdown(&client).await;
     assert!(!core.stderr().contains(SECRET), "{}", core.stderr());
@@ -824,7 +838,8 @@ async fn a_block_in(file: &str, config_dir: bool, problem: &str) {
     std::fs::remove_file(core.path(file)).unwrap();
     call(&client, "agent.connect", json!({})).await;
     let (chat, reply) = send(&client, None, "hello").await;
-    assert_eq!(finished(&client, &chat, &reply).await["state"], "done");
+    let m = finished(&client, &chat, &reply).await;
+    assert_eq!(m["state"], "done", "{m}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     let log = network_log(&client).await;
     let chats = call(&client, "agent.chats", json!({})).await;
@@ -898,7 +913,8 @@ async fn an_empty_env_block_changes_nothing() {
     let status = call(&client, "agent.connect", json!({})).await;
     assert_eq!(claude(&status)["problem"], Value::Null, "{status}");
     let (chat, reply) = send(&client, None, "hello").await;
-    assert_eq!(finished(&client, &chat, &reply).await["state"], "done");
+    let m = finished(&client, &chat, &reply).await;
+    assert_eq!(m["state"], "done", "{m}");
 }
 
 #[tokio::test]
