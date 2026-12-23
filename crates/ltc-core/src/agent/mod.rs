@@ -65,11 +65,11 @@ pub(crate) struct Turn {
 /// that the action exists and that its fields have the right names and types.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Call {
-    LookGet,
-    LookList,
-    LookSet { changes: serde_json::Value, partial: bool },
-    LookUse { id: String },
-    LookSave { name: String },
+    Get,
+    List,
+    Set { changes: serde_json::Value, partial: bool },
+    Use { id: String },
+    Save { name: String },
 }
 
 /// What the core says to a [`Call`].

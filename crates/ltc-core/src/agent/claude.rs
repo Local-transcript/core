@@ -1106,12 +1106,12 @@ mod tests {
     fn each_action_is_taken_with_exactly_its_fields() {
         let init = init_with_actions();
         for (name, args, call) in [
-            ("look_get", json!({}), Call::LookGet),
-            ("look_list", Value::Null, Call::LookList),
-            ("look_set", json!({ "changes": { "corners": 99 } }), Call::LookSet { changes: json!({ "corners": 99 }), partial: true }),
-            ("look_set", json!({ "changes": {}, "partial": false }), Call::LookSet { changes: json!({}), partial: false }),
-            ("look_use", json!({ "id": "night" }), Call::LookUse { id: "night".into() }),
-            ("look_save", json!({ "name": "Company" }), Call::LookSave { name: "Company".into() }),
+            ("look_get", json!({}), Call::Get),
+            ("look_list", Value::Null, Call::List),
+            ("look_set", json!({ "changes": { "corners": 99 } }), Call::Set { changes: json!({ "corners": 99 }), partial: true }),
+            ("look_set", json!({ "changes": {}, "partial": false }), Call::Set { changes: json!({}), partial: false }),
+            ("look_use", json!({ "id": "night" }), Call::Use { id: "night".into() }),
+            ("look_save", json!({ "name": "Company" }), Call::Save { name: "Company".into() }),
         ] {
             let used = use_of("tool_use", &format!("mcp__lt__{name}"), args.clone());
             let asked = request("lt", "tools/call", name, args);
@@ -1481,7 +1481,7 @@ mod tests {
                     seen.push(call);
                     reaction.clone()
                 });
-                assert_eq!((got, seen), (end.clone(), vec![Call::LookGet]));
+                assert_eq!((got, seen), (end.clone(), vec![Call::Get]));
                 assert_eq!(fake.read("stdin"), actions::user_message("secret words") + "\n");
                 assert!(fake.read("args").contains(&format!("--allowedTools|{}|", actions::tools().join(","))));
                 if end == End::Done {

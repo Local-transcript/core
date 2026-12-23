@@ -4,6 +4,7 @@
 //! Two kinds of "no": a call that does not fit ends the reply and nothing runs;
 //! a call that fits but cannot be done answers why, changes nothing and lets the
 //! reply go on, up to three times.
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{Call, Reaction};
@@ -21,12 +22,61 @@ const WORDS: usize = 4;
 const TOO_MANY: &str = "The reply was stopped: one reply can do at most 10 actions, of these at most 5 look changes and 1 saved look.";
 const TOO_MANY_REFUSALS: &str = "The reply was stopped after 3 actions that could not be done.";
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Status {
     Done,
     Refused,
     Off,
     Failed,
+    /// Taken back since. Never stored: told from the look's history.
+    Undone,
+}
+
+/// One line of the chat, as stored with the reply and as sent to the app.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Action {
+    id: String,
+    at: u64,
+    group: String,
+    name: String,
+    status: Status,
+    text: String,
+    #[serde(default)]
+    undoable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change: Option<u64>,
+}
+
+impl Action {
+    pub fn new(id: String, at: u64, note: Note) -> Self {
+        let Note { name, status, text, change } = note;
+        Self { id, at, group: "look".into(), name: name.into(), status, text, undoable: false, change }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn is_change(&self) -> bool {
+        self.change.is_some()
+    }
+
+    /// As the app shows it now. `marks` = [`Looks::marks`]: only the newest
+    /// change can be undone.
+    pub fn now(&self, marks: &(Option<u64>, Vec<u64>)) -> Self {
+        let mut action = self.clone();
+        let (newest, undone) = marks;
+        if let Some(change) = action.change.filter(|_| action.status == Status::Done) {
+            if undone.contains(&change) {
+                action.status = Status::Undone;
+                action.text = format!("{}. Undone.", action.text);
+            } else {
+                action.undoable = *newest == Some(change);
+            }
+        }
+        action
+    }
 }
 
 /// What the chat shows about a call.
@@ -70,11 +120,11 @@ impl Gate {
     /// chat line a change belongs to.
     pub fn run(&mut self, looks: &Looks, call: Call, allowed: bool, line: Line) -> Outcome {
         let (name, not) = match &call {
-            Call::LookGet => ("get", "Look not read"),
-            Call::LookList => ("list", "Look not read"),
-            Call::LookSet { .. } => ("set", "Look not changed"),
-            Call::LookUse { .. } => ("use", "Look not changed"),
-            Call::LookSave { .. } => ("save", "Look not saved"),
+            Call::Get => ("get", "Look not read"),
+            Call::List => ("list", "Look not read"),
+            Call::Set { .. } => ("set", "Look not changed"),
+            Call::Use { .. } => ("use", "Look not changed"),
+            Call::Save { .. } => ("save", "Look not saved"),
         };
         let mut out = Outcome { reaction: Reaction::NotOurs, note: None, rev: None, touched: Vec::new() };
         self.actions += 1;
@@ -92,11 +142,11 @@ impl Gate {
         } else {
             let before = looks.rev();
             let done: Result<Value, Fail> = match call {
-                Call::LookGet => Ok(looks.get()),
-                Call::LookList => Ok(looks.list()),
-                Call::LookSet { changes, partial } => looks.set(&changes, partial, Some(line)).map(|done| self.look(&mut out, name, done)),
-                Call::LookUse { id } => looks.use_look(&id, Some(line)).map(|(done, _)| self.look(&mut out, name, done)),
-                Call::LookSave { name: wanted } => looks.save(&wanted, false).map(|saved| {
+                Call::Get => Ok(looks.get()),
+                Call::List => Ok(looks.list()),
+                Call::Set { changes, partial } => looks.set(&changes, partial, Some(line)).map(|done| self.look(&mut out, name, done)),
+                Call::Use { id } => looks.use_look(&id, Some(line)).map(|(done, _)| self.look(&mut out, name, done)),
+                Call::Save { name: wanted } => looks.save(&wanted, false).map(|saved| {
                     self.saves += 1;
                     let text = format!("Look saved as \"{}\".", saved["name"].as_str().unwrap_or_default());
                     out.note = note(Status::Done, text, None);
@@ -179,11 +229,11 @@ mod tests {
     }
 
     fn set(changes: Value) -> Call {
-        Call::LookSet { changes, partial: true }
+        Call::Set { changes, partial: true }
     }
 
     fn save(name: &str) -> Call {
-        Call::LookSave { name: name.into() }
+        Call::Save { name: name.into() }
     }
 
     fn refused(out: &Outcome) -> bool {
@@ -209,8 +259,8 @@ mod tests {
         assert_eq!(changed(&["dark", "colours", "corners", "shadow", "dots", "fonts"]), "Look changed: dark, colours, corners, shadow and 2 more");
         // Using and saving, and reading without a line.
         assert_eq!(text(&reply.run(save("Company"))), "Look saved as \"Company\".");
-        assert!(text(&reply.run(Call::LookUse { id: "standard".into() })).starts_with("Look changed: light"));
-        for call in [Call::LookGet, Call::LookList] {
+        assert!(text(&reply.run(Call::Use { id: "standard".into() })).starts_with("Look changed: light"));
+        for call in [Call::Get, Call::List] {
             let out = reply.run(call);
             assert!(out.note.is_none() && out.rev.is_none() && !refused(&out));
         }
@@ -222,7 +272,7 @@ mod tests {
             (set(json!({ "corners": 21 })), "Look not changed: corners can be 0 to 20."),
             (set(json!({ "corners": 3, "base": "blue" })), "Look not changed: base can be light, dark."),
             (set(json!({ "colors": { "page": "red" } })), "Look not changed: page must be a colour like #1a2b3c."),
-            (Call::LookUse { id: "nope".into() }, "Look not changed. There is no look with that id."),
+            (Call::Use { id: "nope".into() }, "Look not changed. There is no look with that id."),
             (save("Night"), "Look not saved. Night is the name of a look the app has itself."),
         ] {
             let mut reply = Reply::new();
@@ -239,7 +289,7 @@ mod tests {
         assert!(refused(&out) && text(&out).starts_with("Look not changed: the text would be hard to read."), "{}", text(&out));
         assert_eq!(reply.look(), before);
         // Switched off: no data, nothing changed.
-        for call in [Call::LookGet, Call::LookList, set(json!({ "corners": 3 }))] {
+        for call in [Call::Get, Call::List, set(json!({ "corners": 3 }))] {
             let mut reply = Reply::new();
             let out = reply.run_as(call, false);
             let Reaction::Answer { data, refused: true } = &out.reaction else { panic!("{:?}", out.reaction) };
@@ -282,16 +332,16 @@ mod tests {
         let stop = Reaction::Stop(TOO_MANY.into());
         let mut reply = Reply::new();
         for _ in 0..10 {
-            assert_ne!(reply.run(Call::LookGet).reaction, stop);
+            assert_ne!(reply.run(Call::Get).reaction, stop);
         }
-        assert_eq!(reply.run(Call::LookGet).reaction, stop);
+        assert_eq!(reply.run(Call::Get).reaction, stop);
 
         let mut reply = Reply::new();
         for i in 1..=5 {
             assert_ne!(reply.run(set(json!({ "corners": i }))).reaction, stop);
         }
-        assert_ne!(reply.run(Call::LookGet).reaction, stop);
-        for call in [set(json!({ "corners": 9 })), Call::LookUse { id: "night".into() }] {
+        assert_ne!(reply.run(Call::Get).reaction, stop);
+        for call in [set(json!({ "corners": 9 })), Call::Use { id: "night".into() }] {
             assert_eq!(reply.run(call).reaction, stop);
             assert_eq!(reply.look()["corners"], 5);
         }

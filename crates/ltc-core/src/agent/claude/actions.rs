@@ -51,18 +51,18 @@ fn call(name: &str, arguments: &Value) -> Option<Call> {
         _ => None,
     };
     let call = match name {
-        "look_get" => Call::LookGet,
-        "look_list" => Call::LookList,
+        "look_get" => Call::Get,
+        "look_list" => Call::List,
         "look_set" => {
             let partial = match args.remove("partial") {
                 None => true,
                 Some(v) => v.as_bool()?,
             };
             let changes = args.remove("changes").filter(Value::is_object)?;
-            Call::LookSet { changes, partial }
+            Call::Set { changes, partial }
         }
-        "look_use" => Call::LookUse { id: text(args.remove("id"))? },
-        "look_save" => Call::LookSave { name: text(args.remove("name"))? },
+        "look_use" => Call::Use { id: text(args.remove("id"))? },
+        "look_save" => Call::Save { name: text(args.remove("name"))? },
         _ => return None,
     };
     args.is_empty().then_some(call)

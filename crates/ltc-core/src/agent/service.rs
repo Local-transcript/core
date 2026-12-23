@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use super::actions::Gate;
+use super::actions::{Action, Gate};
 use super::{Account, Agent, Call, Detection, End, Step, Turn};
 use crate::core::{blocking, str_param, Core};
-use crate::look::store::Line;
+use crate::look::store::{Line, Looks};
 use crate::recording::{new_id, now_ms};
 use crate::util::{lock, write_atomic};
 
@@ -61,6 +61,9 @@ struct Message {
     at: u64,
     state: MessageState,
     error: Option<String>,
+    /// What the agent did in the app during this reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    actions: Vec<Action>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,7 +92,12 @@ impl Chat {
         json!({ "id": self.id, "title": self.title, "createdAt": self.created_at, "updatedAt": self.updated_at, "running": running })
     }
 
-    fn full(&self, running: bool) -> Value {
+    /// With every action line as it stands now.
+    fn full(mut self, running: bool, looks: &Looks) -> Value {
+        if self.messages.iter().flat_map(|m| &m.actions).any(Action::is_change) {
+            let marks = looks.marks();
+            self.messages.iter_mut().flat_map(|m| &mut m.actions).for_each(|a| *a = a.now(&marks));
+        }
         let mut v = self.summary(running);
         v["messages"] = json!(self.messages);
         v
@@ -305,12 +313,27 @@ impl Reply {
         let (looks, mut gate) = (core.looks(), Gate::default());
         let mut act = |call: Call| {
             let line = Line { chat_id: chat_id.clone(), message_id: message_id.clone(), action_id: new_id() };
+            let action_id = line.action_id.clone();
             // Asked at every call: the user can turn it off during a reply.
             let allowed = look_switch(&data, &core.engine.config.secret_key) == Some(true);
             let out = gate.run(&looks, call, allowed, line);
             if let Some(rev) = out.rev {
                 core.look_changed(rev);
             }
+            if let Some(note) = out.note {
+                let action = Action::new(action_id.clone(), now_ms(), note);
+                let marks = looks.marks();
+                let mut chat = lock(&chat);
+                if let Some(m) = chat.messages.iter_mut().find(|m| m.id == message_id) {
+                    m.actions.push(action.clone());
+                    // At once: what was done stays on record however the reply ends.
+                    if let Err(e) = save(&data, &mut chat) {
+                        eprintln!("ltcd: {e}");
+                    }
+                    core.emit("agent.action", json!({ "chatId": chat_id, "messageId": message_id, "action": action.now(&marks) }));
+                }
+            }
+            core.agent_lines_changed(&out.touched.into_iter().filter(|l| l.action_id != action_id).collect::<Vec<_>>());
             out.reaction
         };
         let stop = slot.stop.clone();
@@ -489,17 +512,40 @@ impl Core {
         .await
     }
 
+    /// Send these lines again: their Undo may have moved.
+    pub(crate) fn agent_lines_changed(&self, lines: &[Line]) {
+        if lines.is_empty() {
+            return;
+        }
+        let marks = self.looks().marks();
+        for line in lines {
+            let live = {
+                let state = lock(&self.agent.state);
+                state.running.as_ref().filter(|r| r.chat_id == line.chat_id).and_then(|r| r.chat.clone())
+            };
+            let chat = live.map(|c| lock(&c).clone()).or_else(|| load(&self.ctx.user_dir, &line.chat_id));
+            let message = chat.as_ref().and_then(|c| c.messages.iter().find(|m| m.id == line.message_id));
+            if let Some(action) = message.and_then(|m| m.actions.iter().find(|a| a.id() == line.action_id)) {
+                let action = action.now(&marks);
+                self.emit("agent.action", json!({ "chatId": line.chat_id, "messageId": line.message_id, "action": action }));
+            }
+        }
+    }
+
     async fn agent_chat(&self, id: String) -> Result<Value, RpcError> {
         let (data, state) = (self.ctx.user_dir.clone(), self.agent.state.clone());
+        let looks = self.looks();
         let wanted = id.clone();
         let found = blocking(move || {
-            {
+            let live = {
                 let state = lock(&state);
-                if let Some(chat) = state.running.as_ref().filter(|r| r.chat_id == wanted).and_then(|r| r.chat.as_ref()) {
-                    return Ok(Some(lock(chat).full(true)));
-                }
-            }
-            Ok(load(&data, &wanted).map(|c| c.full(false)))
+                let running = state.running.as_ref().filter(|r| r.chat_id == wanted);
+                running.and_then(|r| r.chat.as_ref()).map(|c| lock(c).clone())
+            };
+            Ok(match live {
+                Some(chat) => Some(chat.full(true, &looks)),
+                None => load(&data, &wanted).map(|c| c.full(false, &looks)),
+            })
         })
         .await?;
         found.ok_or_else(|| unknown_chat(&id))
@@ -578,7 +624,7 @@ impl Core {
         }
         // The folder of an account can change; the newest one is kept.
         chat.account = Some(account.clone());
-        let message = |role, text: String, state| Message { id: new_id(), role, text, at: now, state, error: None };
+        let message = |role, text: String, state| Message { id: new_id(), role, text, at: now, state, error: None, actions: Vec::new() };
         let question = message(Role::User, text.clone(), MessageState::Done);
         let answer = message(Role::Agent, String::new(), MessageState::Streaming);
         let (message_id, reply_id) = (question.id.clone(), answer.id.clone());
@@ -798,7 +844,7 @@ mod tests {
         }
 
         allow(&core).await;
-        lock(&fake.calls).push(Call::LookSet { changes: json!({ "corners": 8 }), partial: true });
+        lock(&fake.calls).push(Call::Set { changes: json!({ "corners": 8 }), partial: true });
         let mut events = core.subscribe();
         let sent = call(&core, "agent.send", json!({ "text": "rounder", "can": ["look"] })).await.unwrap();
         finished(&core, &sent["chatId"]).await;
@@ -826,7 +872,7 @@ mod tests {
             assert_eq!(call(&core, "agent.setSwitch", bad).await.unwrap_err().code, codes::INVALID_PARAMS);
         }
         let ask = |core: Arc<Core>, fake: Arc<Fake>| async move {
-            lock(&fake.calls).push(Call::LookSet { changes: json!({ "corners": 8 }), partial: true });
+            lock(&fake.calls).push(Call::Set { changes: json!({ "corners": 8 }), partial: true });
             let sent = call(&core, "agent.send", json!({ "text": "rounder", "can": ["look"] })).await.unwrap();
             finished(&core, &sent["chatId"]).await;
             let reaction = lock(&fake.reactions).pop().unwrap();
@@ -845,6 +891,65 @@ mod tests {
         // An acceptance of an older notice does not count.
         call(&core, "settings.set", json!({ "key": LOOK_SWITCH, "value": { "on": true, "notice": 0 } })).await.unwrap();
         assert!(call(&core, "agent.status", json!({})).await.unwrap()["switches"]["look"].is_null());
+    }
+
+    #[tokio::test]
+    async fn what_was_done_is_a_line_of_the_reply_and_undo_moves_with_the_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let (core, fake) = with_fake(root.path());
+        call(&core, "agent.connect", json!({})).await.unwrap();
+        allow(&core).await;
+        let mut events = core.subscribe();
+        let set = |corners: u64| Call::Set { changes: json!({ "corners": corners }), partial: true };
+        // Two changes, a refusal, then a shape the app does not know: the reply
+        // fails and the two changes stay.
+        lock(&fake.calls).extend([set(8), set(9), set(99), Call::Set { changes: json!({ "cursor": 1 }), partial: true }, set(3)]);
+        let sent = call(&core, "agent.send", json!({ "text": "rounder", "can": ["look"] })).await.unwrap();
+        let chat_id = sent["chatId"].clone();
+        let lines = |chat: Value| {
+            let lines = chat["messages"][1]["actions"].as_array().unwrap().clone();
+            lines.iter().map(|a| (a["status"].as_str().unwrap().to_string(), a["undoable"] == true, a["text"].as_str().unwrap().to_string())).collect::<Vec<_>>()
+        };
+        let line = |status: &str, undoable, text: &str| (status.to_string(), undoable, text.to_string());
+        let chat = finished(&core, &chat_id).await;
+        assert_eq!(chat["messages"][1]["state"], "failed");
+        assert_eq!(
+            lines(chat.clone()),
+            [
+                line("done", false, "Look changed: corners"),
+                line("done", true, "Look changed: corners"),
+                line("refused", false, "Look not changed: corners can be 0 to 20."),
+            ]
+        );
+        assert_eq!(call(&core, "look.get", json!({})).await.unwrap()["look"]["corners"], 9);
+
+        // (id, status, undoable) of every agent.action since the last look.
+        let mut seen = move || {
+            let mut out = Vec::new();
+            while let Ok(e) = events.try_recv() {
+                if e["type"] == "agent.action" {
+                    assert_eq!((&e["chatId"], &e["messageId"]), (&chat_id, &sent["replyId"]));
+                    out.push((e["action"]["id"].clone(), e["action"]["status"].clone(), e["action"]["undoable"].clone()));
+                }
+            }
+            out
+        };
+        let ids: Vec<Value> = chat["messages"][1]["actions"].as_array().unwrap().iter().map(|a| a["id"].clone()).collect();
+        let event = |i: usize, status: &str, undoable: bool| (ids[i].clone(), json!(status), json!(undoable));
+        assert_eq!(seen(), [event(0, "done", true), event(1, "done", true), event(0, "done", false), event(2, "refused", false)]);
+
+        // Undo from the app: the newest is undone, the one before can be again.
+        let change = chat["messages"][1]["actions"][1]["change"].clone();
+        call(&core, "look.undo", json!({ "change": change })).await.unwrap();
+        assert_eq!(seen(), [event(1, "undone", false), event(0, "done", true)]);
+        let chat_id = chat["id"].clone();
+        let after = lines(call(&core, "agent.chat", json!({ "chatId": chat_id })).await.unwrap());
+        assert_eq!(after[0], line("done", true, "Look changed: corners"));
+        assert_eq!(after[1], line("undone", false, "Look changed: corners. Undone."));
+        // A change by hand takes Undo off the lines.
+        call(&core, "look.set", json!({ "changes": { "corners": 3 } })).await.unwrap();
+        assert_eq!(seen(), [event(0, "done", false)]);
+        assert!(!lines(call(&core, "agent.chat", json!({ "chatId": chat_id })).await.unwrap()).iter().any(|l| l.1));
     }
 
     #[tokio::test]
@@ -1070,7 +1175,7 @@ mod tests {
             account: None,
             created_at: 1,
             updated_at: 1,
-            messages: vec![Message { id: new_id(), role: Role::Agent, text: "half".into(), at: 1, state: MessageState::Streaming, error: None }],
+            messages: vec![Message { id: new_id(), role: Role::Agent, text: "half".into(), at: 1, state: MessageState::Streaming, error: None, actions: Vec::new() }],
             unsaved: false,
             deleted: false,
         };

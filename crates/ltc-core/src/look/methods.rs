@@ -46,6 +46,7 @@ impl Core {
         if done.rev != before {
             self.look_changed(done.rev);
         }
+        self.agent_lines_changed(&done.touched);
         let mut out = self.looks().get();
         out["changed"] = json!(done.changed);
         out
