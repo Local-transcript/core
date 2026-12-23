@@ -7,11 +7,14 @@
 //!
 //! Claude Code's own files can still add an `env` block past all of this: while
 //! one is there, no reply is started ([`files`]).
+//!
+//! Omarchy's `claude` is a launcher that picks the account. The core asks it
+//! first, checks that account's folder and pins it, so both see the same one.
 
 mod files;
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -21,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{Agent, Detection, End, Step, Turn};
+use super::{Account, Agent, Detection, End, Step, Turn};
 
 /// Every option the restricted session needs; `--help` must list them all.
 const REQUIRED_OPTIONS: [&str; 13] = [
@@ -51,6 +54,16 @@ const MAX_LINE: u64 = 16 * 1024 * 1024;
 const MAX_CHECK_OUTPUT: usize = 256 * 1024;
 const MAX_STDERR: usize = 8 * 1024;
 
+const REFUSAL_URL: &str = "https://github.com/Local-transcript/landing/wiki/Agent-Chat#when-chat-is-refused";
+const CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+/// Omarchy: tells the launcher which account folder to use; empty = main.
+const PINNED_HOME: &str = "OMARCHY_AGENT_CLAUDE_HOME";
+/// What Omarchy's `claude` launcher runs.
+const LAUNCHER_MARK: &[u8] = b"omarchy-agent-account-exec";
+const NO_ACCOUNT: &str = "Chat is off because it cannot tell which Claude account is in use. Omarchy's account \
+    switcher (`omarchy-agent-account-home claude`) gave no usable answer, so an `env` block (a list of \
+    settings) could be missed. Check your accounts in Omarchy, then try again.";
+
 const NOT_FOUND: &str =
     "Claude Code was not found on this computer. Install it, sign in, then try again.";
 const TOO_OLD: &str =
@@ -67,8 +80,18 @@ impl Agent for ClaudeCode {
     fn name(&self) -> &'static str {
         "Claude Code"
     }
-    fn help_url(&self) -> &'static str {
-        "https://code.claude.com/docs/en/setup"
+    fn help_url(&self, problem: Option<&str>) -> &'static str {
+        match problem {
+            Some(files::SETTINGS | files::COMPANY) => REFUSAL_URL,
+            _ => "https://code.claude.com/docs/en/setup",
+        }
+    }
+    fn account(&self) -> Result<Account, String> {
+        let bin = find().ok_or(NOT_FOUND)?;
+        Setup::real().account(&bin).map_err(|blocked| blocked.help)
+    }
+    fn earlier_account(&self) -> Account {
+        Account { folder: Setup::real().folder(), id: None }
     }
     fn destination(&self) -> &'static str {
         "api.anthropic.com (via Claude Code)"
@@ -85,8 +108,8 @@ impl Agent for ClaudeCode {
             None => End::Failed(NOT_FOUND.into()),
         }
     }
-    fn forget(&self, chat_dir: &Path) -> Result<(), String> {
-        forget_at(find(), chat_dir)
+    fn forget(&self, chat_dir: &Path, account: &Account) -> Result<(), String> {
+        forget_at(find(), &Setup::real(), chat_dir, account)
     }
 }
 
@@ -94,17 +117,102 @@ impl Agent for ClaudeCode {
 struct Setup {
     env: BTreeMap<OsString, OsString>,
     company: PathBuf,
+    /// Where Omarchy keeps its account list, when not under the home folder.
+    state_home: Option<OsString>,
 }
 
 impl Setup {
     /// Only tests build another one.
     fn real() -> Self {
-        Self { env: child_env(), company: files::COMPANY_DIR.into() }
+        let state_home = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty());
+        Self { env: child_env(), company: files::COMPANY_DIR.into(), state_home }
     }
 
-    fn blocked(&self) -> Option<files::Blocked> {
-        files::check(&self.env, &self.company)
+    fn var(&self, wanted: &str) -> Option<&OsString> {
+        // Windows variable names have no letter case.
+        self.env
+            .iter()
+            .find(|(n, _)| if cfg!(windows) { n.eq_ignore_ascii_case(wanted) } else { *n == OsStr::new(wanted) })
+            .map(|(_, v)| v)
     }
+
+    /// `CLAUDE_CONFIG_DIR` as the core got it; empty = none.
+    fn folder(&self) -> PathBuf {
+        self.var(CONFIG_DIR).map(PathBuf::from).unwrap_or_default()
+    }
+
+    /// The account a start of `bin` would use now. A `CLAUDE_CONFIG_DIR` of the
+    /// user wins over Omarchy's choice, as it does in the launcher itself.
+    fn account(&self, bin: &Path) -> Result<Account, files::Blocked> {
+        let folder = self.folder();
+        if !folder.as_os_str().is_empty() || !is_launcher(bin) {
+            return Ok(Account { folder, id: None });
+        }
+        self.selected().ok_or_else(|| files::Blocked { problem: files::SETTINGS, help: NO_ACCOUNT.into() })
+    }
+
+    /// Ask Omarchy's switcher. `None` = it failed, hung or made no sense.
+    fn selected(&self) -> Option<Account> {
+        let mut env = self.env.clone();
+        if let Some(dir) = &self.state_home {
+            env.insert("XDG_STATE_HOME".into(), dir.clone());
+        }
+        let out = quick(Path::new("omarchy-agent-account-home"), env, &["claude"], CHECK_LIMIT).filter(|o| o.success)?;
+        let folder = PathBuf::from(out.stdout.strip_suffix('\n').unwrap_or(&out.stdout));
+        let usable = folder.as_os_str().is_empty() || (folder.is_absolute() && !out.stdout.trim_end().contains('\n'));
+        if !usable {
+            return None;
+        }
+        Some(Account { folder, id: Some(self.selected_id()?) })
+    }
+
+    /// The name of the active account in the switcher's list; only that one value
+    /// is taken. A switch can move an account's sign-in into the main folder, so
+    /// the folder alone does not tell two accounts apart.
+    fn selected_id(&self) -> Option<String> {
+        let state = match &self.state_home {
+            Some(dir) => PathBuf::from(dir),
+            None => PathBuf::from(self.var("HOME")?).join(".local").join("state"),
+        };
+        if !state.is_absolute() {
+            return None;
+        }
+        let list = state.join("omarchy").join("agents").join("accounts").join("claude.json");
+        match std::fs::metadata(&list) {
+            // No list: there is only the one account.
+            Err(e) if e.kind() == ErrorKind::NotFound => return Some("main".into()),
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_LINE => {}
+            _ => return None,
+        }
+        let list: Value = serde_json::from_slice(&std::fs::read(&list).ok()?).ok()?;
+        Some(list.as_object()?.get("active").and_then(Value::as_str).unwrap_or("main").to_string())
+    }
+
+    /// The variables for a start of `bin` under `account`.
+    fn env_for(&self, bin: &Path, account: &Account) -> BTreeMap<OsString, OsString> {
+        let mut env = self.env.clone();
+        if account.folder != self.folder() {
+            env.retain(|n, _| !n.eq_ignore_ascii_case(CONFIG_DIR));
+            if !account.folder.as_os_str().is_empty() {
+                env.insert(CONFIG_DIR.into(), account.folder.clone().into());
+            }
+        }
+        if is_launcher(bin) {
+            env.insert(PINNED_HOME.into(), account.folder.clone().into());
+        }
+        env
+    }
+
+    fn blocked(&self, env: &BTreeMap<OsString, OsString>) -> Option<files::Blocked> {
+        files::check(env, &self.company)
+    }
+}
+
+/// A short script that hands over to Omarchy's account launcher.
+fn is_launcher(bin: &Path) -> bool {
+    let mut start = Vec::new();
+    let read = std::fs::File::open(bin).and_then(|f| f.take(4096).read_to_end(&mut start));
+    read.is_ok() && start.starts_with(b"#!") && start.windows(LAUNCHER_MARK.len()).any(|w| w == LAUNCHER_MARK)
 }
 
 // ---------------------------------------------------------------- find, check
@@ -137,11 +245,20 @@ fn runnable(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Version and help checks, then a fresh look at [`files`].
+/// Which account, version and help checks under it, then a fresh look at [`files`].
 fn detect_at(bin: Option<PathBuf>, setup: &Setup) -> Detection {
-    let mut detection = detect_program(bin);
+    let account = bin.as_deref().map(|bin| setup.account(bin));
+    let (bin, account) = match (bin, account) {
+        (Some(bin), Some(Ok(account))) => (bin, account),
+        (_, Some(Err(blocked))) => {
+            return Detection { found: true, version: None, usable: false, problem: Some(blocked.problem), help: Some(blocked.help) }
+        }
+        _ => return detect_program(None, &setup.env),
+    };
+    let env = setup.env_for(&bin, &account);
+    let mut detection = detect_program(Some(bin), &env);
     if detection.usable {
-        if let Some(blocked) = setup.blocked() {
+        if let Some(blocked) = setup.blocked(&env) {
             detection.usable = false;
             detection.problem = Some(blocked.problem);
             detection.help = Some(blocked.help);
@@ -150,7 +267,7 @@ fn detect_at(bin: Option<PathBuf>, setup: &Setup) -> Detection {
     detection
 }
 
-fn detect_program(bin: Option<PathBuf>) -> Detection {
+fn detect_program(bin: Option<PathBuf>, env: &BTreeMap<OsString, OsString>) -> Detection {
     let problem = |found, version, problem, help: &str| Detection {
         found,
         version,
@@ -159,10 +276,10 @@ fn detect_program(bin: Option<PathBuf>) -> Detection {
         help: Some(help.to_string()),
     };
     let Some(bin) = bin else { return problem(false, None, "not-found", NOT_FOUND) };
-    let Some(version) = version_of(&bin) else {
+    let Some(version) = version_of(&bin, env) else {
         return problem(true, None, "error", CHECK_FAILED);
     };
-    match quick(&bin, &["--help"], CHECK_LIMIT) {
+    match quick(&bin, env.clone(), &["--help"], CHECK_LIMIT) {
         Some(help) if help.success => {
             if missing_options(&help.stdout).is_empty() {
                 Detection { found: true, version: Some(version), usable: true, problem: None, help: None }
@@ -175,8 +292,8 @@ fn detect_program(bin: Option<PathBuf>) -> Detection {
 }
 
 /// `2.1.337 (Claude Code)` -> `2.1.337`.
-fn version_of(bin: &Path) -> Option<String> {
-    let out = quick(bin, &["--version"], CHECK_LIMIT).filter(|o| o.success)?;
+fn version_of(bin: &Path, env: &BTreeMap<OsString, OsString>) -> Option<String> {
+    let out = quick(bin, env.clone(), &["--version"], CHECK_LIMIT).filter(|o| o.success)?;
     out.stdout.split_whitespace().next().map(|v| v.chars().take(40).collect())
 }
 
@@ -420,11 +537,12 @@ fn run_at(bin: &Path, setup: &Setup, turn: Turn, stop: &AtomicBool, on_step: &mu
     if cfg!(windows) && batch {
         args.iter_mut().for_each(|a| *a = a.replace(['\r', '\n'], " "));
     }
-    let mut cmd = program_with(bin, setup.env.clone());
+    let env = setup.env_for(bin, &turn.account);
+    let mut cmd = program_with(bin, env.clone());
     cmd.args(args).current_dir(&turn.chat_dir).stdin(Stdio::piped());
     // Looked at again for every reply, right before the process starts, with
     // the very variables it gets.
-    if let Some(blocked) = setup.blocked() {
+    if let Some(blocked) = setup.blocked(&env) {
         return End::Failed(blocked.help);
     }
     let Ok(mut tree) = ProcTree::spawn(cmd) else {
@@ -518,13 +636,13 @@ fn run_at(bin: &Path, setup: &Setup, turn: Turn, stop: &AtomicBool, on_step: &mu
         (Failure::Other, Some(stderr)) => classify(&stderr.text()),
         _ => failure,
     };
-    let version = stream.version.or_else(|| version_of(bin)).unwrap_or_else(|| "unknown".into());
+    let version = stream.version.or_else(|| version_of(bin, &env)).unwrap_or_else(|| "unknown".into());
     End::Failed(failure.sentence(&version))
 }
 
 // ------------------------------------------------------------------- clean up
 
-fn forget_at(bin: Option<PathBuf>, chat_dir: &Path) -> Result<(), String> {
+fn forget_at(bin: Option<PathBuf>, setup: &Setup, chat_dir: &Path, account: &Account) -> Result<(), String> {
     // `purge` deletes a whole project's data: one exact folder, never more.
     let exact = chat_dir.is_absolute()
         && chat_dir.parent().is_some()
@@ -535,8 +653,13 @@ fn forget_at(bin: Option<PathBuf>, chat_dir: &Path) -> Result<(), String> {
     let Some(bin) = bin else {
         return Err("Claude Code's copy was not deleted: Claude Code was not found.".into());
     };
-    let args: [&std::ffi::OsStr; 3] = ["purge".as_ref(), "--yes".as_ref(), chat_dir.as_os_str()];
-    match quick(&bin, &args, PURGE_LIMIT) {
+    // Purging in a folder that is gone would find nothing and look done.
+    let folder = &account.folder;
+    if *folder != setup.folder() && !folder.as_os_str().is_empty() && !(folder.is_absolute() && folder.is_dir()) {
+        return Err("Claude Code's copy was not deleted: the folder of the chat's account is gone.".into());
+    }
+    let args: [&OsStr; 3] = ["purge".as_ref(), "--yes".as_ref(), chat_dir.as_os_str()];
+    match quick(&bin, setup.env_for(&bin, account), &args, PURGE_LIMIT) {
         Some(out) if out.success => Ok(()),
         _ => Err("Claude Code could not delete its own copy of this chat.".into()),
     }
@@ -578,11 +701,6 @@ fn kept(name: &str, windows: bool) -> bool {
     }
 }
 
-/// Every check, reply and purge starts here.
-fn program(bin: &Path) -> Command {
-    program_with(bin, child_env())
-}
-
 /// The variables the program gets.
 fn child_env() -> BTreeMap<OsString, OsString> {
     let mut env: BTreeMap<OsString, OsString> = std::env::vars_os()
@@ -605,6 +723,7 @@ fn child_env() -> BTreeMap<OsString, OsString> {
     env
 }
 
+/// Every check, reply and purge starts here.
 fn program_with(bin: &Path, env: BTreeMap<OsString, OsString>) -> Command {
     let mut cmd = Command::new(bin);
     cmd.env_clear().envs(env).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -630,8 +749,8 @@ struct Output {
 }
 
 /// Run a short command with a time limit. `None` = not started or too slow.
-fn quick<S: AsRef<std::ffi::OsStr>>(bin: &Path, args: &[S], limit: Duration) -> Option<Output> {
-    let mut cmd = program(bin);
+fn quick<S: AsRef<OsStr>>(bin: &Path, env: BTreeMap<OsString, OsString>, args: &[S], limit: Duration) -> Option<Output> {
+    let mut cmd = program_with(bin, env);
     cmd.args(args).stdin(Stdio::null());
     let mut tree = ProcTree::spawn(cmd).ok()?;
     let stdout = tree.child.stdout.take().map(|p| keep(p, MAX_CHECK_OUTPUT));
@@ -982,7 +1101,8 @@ mod tests {
     #[test]
     fn forget_needs_a_full_path() {
         for bad in ["", "chats/a", "/", "/data/chats/../.."] {
-            assert!(forget_at(Some("/nonexistent".into()), Path::new(bad)).is_err(), "{bad}");
+            let account = Account { folder: PathBuf::new(), id: None };
+            assert!(forget_at(Some("/nonexistent".into()), &Setup::real(), Path::new(bad), &account).is_err(), "{bad}");
         }
     }
 
@@ -1008,7 +1128,7 @@ mod tests {
             for home in ["HOME", "USERPROFILE"] {
                 env.insert(home.into(), dir.join("home").into());
             }
-            Setup { env, company: dir.join("company") }
+            Setup { env, company: dir.join("company"), state_home: Some(dir.join("state").into()) }
         }
 
         /// A fake `claude`: a shell script in its own temp folder.
@@ -1037,6 +1157,7 @@ mod tests {
                     text: "secret words".into(),
                     system_prompt: "line one\nline two".into(),
                     session: Some("s-0".into()),
+                    account: Account { folder: PathBuf::new(), id: None },
                 };
                 run_at(&self.bin, &self.setup(), turn, stop, on_step)
             }
@@ -1229,7 +1350,7 @@ mod tests {
         #[test]
         fn a_slow_check_is_cut_off() {
             let fake = Fake::new("sleep 60 &\necho $$ $! > \"$D/pids\"\nwait");
-            assert!(quick(&fake.bin, &["--version"], Duration::from_millis(500)).is_none());
+            assert!(quick(&fake.bin, fake.setup().env, &["--version"], Duration::from_millis(500)).is_none());
             fake.assert_all_gone();
         }
 
@@ -1237,11 +1358,158 @@ mod tests {
         fn forget_purges_only_that_folder() {
             let fake = Fake::new("printf '%s|' \"$@\" > \"$D/args\"");
             let chat = fake.dir.path().join("chats").join("c 1");
-            assert_eq!(forget_at(Some(fake.bin.clone()), &chat), Ok(()));
+            let forget = |bin| forget_at(bin, &fake.setup(), &chat, &Account { folder: PathBuf::new(), id: None });
+            assert_eq!(forget(Some(fake.bin.clone())), Ok(()));
             assert_eq!(fake.read("args"), format!("purge|--yes|{}|", chat.display()));
             let failing = Fake::new("exit 1");
-            assert!(forget_at(Some(failing.bin.clone()), &chat).is_err());
-            assert!(forget_at(None, &chat).is_err());
+            assert!(forget(Some(failing.bin.clone())).is_err());
+            assert!(forget(None).is_err());
+        }
+
+        /// Omarchy's two programs, as stand-ins: `claude` hands over to the
+        /// account launcher, and the switcher says which folder is active.
+        fn omarchy(answer: &str) -> Fake {
+            let help: String = REQUIRED_OPTIONS.iter().map(|o| format!("  {o}  text\n")).collect();
+            let fake = Fake::new(&format!(
+                "# stands for: exec omarchy-agent-account-exec claude\n\
+                 echo \"$1|${{CLAUDE_CONFIG_DIR-unset}}|${{OMARCHY_AGENT_CLAUDE_HOME-unset}}\" >> \"$D/starts\"\n\
+                 case \"$1\" in --version) echo '1.2.3 (Claude Code)';; --help) cat <<'END'\n{help}END\n;; purge) ;; \
+                 *) {}\n{}\n{};; esac",
+                echo(INIT),
+                echo(DELTA),
+                echo(RESULT)
+            ));
+            switcher(&fake, answer);
+            fake
+        }
+
+        fn switcher(fake: &Fake, body: &str) {
+            let path = fake.dir.path().join("bin").join("omarchy-agent-account-home");
+            fake.write("bin/omarchy-agent-account-home", &format!("#!/bin/sh\n: >> '{}/asked'\n{body}\n", fake.dir.path().display()));
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        fn omarchy_setup(fake: &Fake) -> Setup {
+            let mut setup = fake.setup();
+            let mut path = fake.dir.path().join("bin").into_os_string();
+            path.push(":/usr/bin:/bin");
+            setup.env.insert("PATH".into(), path);
+            setup
+        }
+
+        fn accounts(fake: &Fake, active: &str) {
+            fake.write("state/omarchy/agents/accounts/claude.json", &format!(r#"{{"active":"{active}","accounts":[]}}"#));
+        }
+
+        /// One reply under the account that is active now.
+        fn reply(fake: &Fake, setup: &Setup) -> (Account, End) {
+            let account = setup.account(&fake.bin).unwrap_or_else(|b| panic!("{}", b.help));
+            let turn = Turn {
+                chat_dir: fake.dir.path().to_path_buf(),
+                text: "hello".into(),
+                system_prompt: "p".into(),
+                session: None,
+                account: account.clone(),
+            };
+            (account, run_at(&fake.bin, setup, turn, &Arc::default(), &mut |_| {}))
+        }
+
+        #[test]
+        fn the_main_account_stays_implicit() {
+            let fake = omarchy("echo");
+            let setup = omarchy_setup(&fake);
+            assert!(detect_at(Some(fake.bin.clone()), &setup).usable);
+            let (account, end) = reply(&fake, &setup);
+            assert_eq!((account.folder.clone(), account.id.as_deref(), end), (PathBuf::new(), Some("main"), End::Done));
+            assert_eq!(forget_at(Some(fake.bin.clone()), &setup, &fake.dir.path().join("c"), &account), Ok(()));
+            // No folder variable, and the launcher is told not to choose again.
+            for start in fake.read("starts").lines() {
+                assert!(start.ends_with("|unset|"), "{start}");
+            }
+            assert_eq!(fake.read("starts").lines().count(), 4);
+        }
+
+        #[test]
+        fn the_active_accounts_folder_is_checked_and_pinned() {
+            let fake = omarchy("echo \"$(dirname \"$0\")/../second\"");
+            fake.write("second/keep", "");
+            accounts(&fake, "second");
+            let setup = omarchy_setup(&fake);
+            let folder = fake.dir.path().join("bin").join("..").join("second");
+            assert!(detect_at(Some(fake.bin.clone()), &setup).usable);
+            let (account, end) = reply(&fake, &setup);
+            assert_eq!((&account.folder, account.id.as_deref(), end), (&folder, Some("second"), End::Done));
+            let pinned = format!("|{}|{}", folder.display(), folder.display());
+            for start in fake.read("starts").lines() {
+                assert!(start.ends_with(&pinned), "{start}");
+            }
+            // A block in the account's folder refuses, and no reply starts.
+            std::fs::remove_file(fake.dir.path().join("starts")).unwrap();
+            fake.write("second/.claude.json", r#"{"env":{"A":"1"}}"#);
+            let d = detect_at(Some(fake.bin.clone()), &setup);
+            assert_eq!((d.usable, d.problem), (false, Some(files::SETTINGS)));
+            assert_eq!(reply(&fake, &setup).1, End::Failed(d.help.unwrap()));
+            assert!(!fake.read("starts").lines().any(|s| s.starts_with("-p")));
+            // Delete pins the folder it is given, not the one active now.
+            switcher(&fake, "echo");
+            assert_eq!(forget_at(Some(fake.bin.clone()), &setup, &fake.dir.path().join("c"), &account), Ok(()));
+            assert!(fake.read("starts").lines().any(|s| s.starts_with("purge") && s.ends_with(&pinned)));
+            std::fs::remove_dir_all(fake.dir.path().join("second")).unwrap();
+            assert!(forget_at(Some(fake.bin.clone()), &setup, &fake.dir.path().join("c"), &account).is_err());
+        }
+
+        #[test]
+        fn two_accounts_in_the_main_folder_are_told_apart() {
+            let fake = omarchy("echo");
+            let setup = omarchy_setup(&fake);
+            accounts(&fake, "main");
+            let first = setup.account(&fake.bin).ok().unwrap();
+            accounts(&fake, "second");
+            let second = setup.account(&fake.bin).ok().unwrap();
+            assert_eq!(first.folder, second.folder);
+            assert!(!first.same(&second));
+        }
+
+        #[test]
+        fn a_switcher_that_cannot_answer_refuses_and_nothing_starts() {
+            let refused = |fake: &Fake, setup: &Setup, why: &str| {
+                let d = detect_at(Some(fake.bin.clone()), setup);
+                assert_eq!((d.found, d.usable, d.problem), (true, false, Some(files::SETTINGS)), "{why}");
+                assert_eq!(d.help.as_deref(), Some(NO_ACCOUNT), "{why}");
+                assert!(setup.account(&fake.bin).is_err(), "{why}");
+                assert!(!fake.dir.path().join("starts").exists(), "{why}");
+            };
+            for answer in ["exit 1", "echo relative/folder", "printf '/a\\n/b\\n'", "sleep 30"] {
+                let fake = omarchy(answer);
+                refused(&fake, &omarchy_setup(&fake), answer);
+            }
+            let fake = omarchy("echo");
+            let setup = omarchy_setup(&fake);
+            for list in ["{", "[]"] {
+                fake.write("state/omarchy/agents/accounts/claude.json", list);
+                refused(&fake, &setup, list);
+            }
+            std::fs::remove_file(fake.dir.path().join("bin").join("omarchy-agent-account-home")).unwrap();
+            let mut without = omarchy_setup(&fake);
+            without.env.insert("PATH".into(), fake.dir.path().join("bin").into());
+            refused(&fake, &without, "missing");
+        }
+
+        #[test]
+        fn without_the_launcher_or_with_an_own_folder_the_switcher_is_not_asked() {
+            let plain = Fake::new("exit 0");
+            switcher(&plain, "exit 1");
+            let account = omarchy_setup(&plain).account(&plain.bin).ok().unwrap();
+            assert_eq!(account, Account { folder: PathBuf::new(), id: None });
+            assert!(!omarchy_setup(&plain).env_for(&plain.bin, &account).contains_key(OsStr::new(PINNED_HOME)));
+            assert!(!plain.dir.path().join("asked").exists());
+
+            let fake = omarchy("exit 1");
+            let mut setup = omarchy_setup(&fake);
+            setup.env.insert(CONFIG_DIR.into(), fake.dir.path().join("own").into());
+            let account = setup.account(&fake.bin).ok().unwrap();
+            assert_eq!(account, Account { folder: fake.dir.path().join("own"), id: None });
+            assert!(!fake.dir.path().join("asked").exists());
         }
     }
 }

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 pub(crate) mod claude;
 pub(crate) mod service;
 
@@ -23,6 +25,24 @@ pub(crate) struct Detection {
     pub help: Option<String>,
 }
 
+/// The account of the agent that a chat belongs to. Kept with the chat.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Account {
+    /// The settings folder chosen for it; empty = the agent's usual one.
+    pub folder: PathBuf,
+    /// The name an account switcher gives it. Its folder can change on a switch.
+    pub id: Option<String>,
+}
+
+impl Account {
+    pub fn same(&self, other: &Account) -> bool {
+        match (&self.id, &other.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.folder == other.folder,
+        }
+    }
+}
+
 /// One reply to make.
 #[derive(Debug, Clone)]
 pub(crate) struct Turn {
@@ -34,6 +54,8 @@ pub(crate) struct Turn {
     pub system_prompt: String,
     /// The agent's own session id from this chat's earlier reply.
     pub session: Option<String>,
+    /// The account checked for this message: the reply must use exactly it.
+    pub account: Account,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,8 +78,13 @@ pub(crate) enum End {
 pub(crate) trait Agent: Send + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;
-    /// Where to get the agent.
-    fn help_url(&self) -> &'static str;
+    /// Where to get the agent, or what to read about `problem`.
+    fn help_url(&self, problem: Option<&str>) -> &'static str;
+    /// Blocking. The account a message would go to now, or the sentence that
+    /// says why it cannot be told.
+    fn account(&self) -> Result<Account, String>;
+    /// The account of chats saved before accounts were noted.
+    fn earlier_account(&self) -> Account;
     /// For the network log, e.g. `api.anthropic.com (via Claude Code)`.
     fn destination(&self) -> &'static str;
     /// Shown by the app: where messages go.
@@ -68,8 +95,8 @@ pub(crate) trait Agent: Send + Sync {
     /// goes through `on_step`. Setting `stop` ends it within 2 seconds.
     fn run(&self, turn: Turn, stop: Arc<AtomicBool>, on_step: &mut dyn FnMut(Step)) -> End;
     /// Blocking. Delete the agent's own copy of the chat that ran in
-    /// `chat_dir` (an absolute folder the core made).
-    fn forget(&self, chat_dir: &Path) -> Result<(), String>;
+    /// `chat_dir` (an absolute folder the core made), under `account`.
+    fn forget(&self, chat_dir: &Path, account: &Account) -> Result<(), String>;
 }
 
 /// Every agent the core can connect.

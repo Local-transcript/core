@@ -829,8 +829,12 @@ fn assert_nothing_inside_below(dir: &Path) {
     }
 }
 
-/// The refusal as `agent.status` words it, checked.
-async fn blocked_help(client: &Client, core: &Core, file: &str, problem: &str, connected: Value) -> String {
+/// Where a refusal about Claude Code's files sends people.
+const REFUSAL_URL: &str = "https://github.com/Local-transcript/landing/wiki/Agent-Chat#when-chat-is-refused";
+
+/// The refusal as `agent.status` words it, checked. `names` is the key the
+/// sentence names.
+async fn blocked_help(client: &Client, core: &Core, file: &str, names: &str, problem: &str, connected: Value) -> String {
     let status = call(client, "agent.status", json!({})).await;
     assert!(!status.to_string().contains(INSIDE), "{status}");
     assert_eq!(status["connected"], connected, "{status}");
@@ -840,7 +844,8 @@ async fn blocked_help(client: &Client, core: &Core, file: &str, problem: &str, c
     let help = agent["help"].as_str().unwrap().to_string();
     let name = Path::new(file).file_name().unwrap().to_str().unwrap();
     assert!(help.contains(name), "{help}");
-    assert!(help.contains("`env`"), "{help}");
+    assert!(help.contains(names), "{help}");
+    assert_eq!(agent["helpUrl"], REFUSAL_URL, "{agent}");
     assert!(help.contains(&core.dir.path().display().to_string()), "{help}");
     help
 }
@@ -848,13 +853,17 @@ async fn blocked_help(client: &Client, core: &Core, file: &str, problem: &str, c
 /// Refused at connect; then, added after connecting, refused at send with
 /// nothing started, noted or changed. Everything else keeps working.
 async fn a_block_in(file: &str, config_dir: bool, problem: &str) {
+    a_refusal(file, config_dir, problem, &block(), "`env`").await;
+}
+
+async fn a_refusal(file: &str, config_dir: bool, problem: &str, content: &str, names: &str) {
     let mut core = core_with(config_dir);
-    write(&core, file, &block());
+    write(&core, file, content);
     let client = core.start().await;
     let watcher = Client::connect(&core.socket).await.unwrap();
     let mut events = watcher.subscribe(&["agent.", "network.request"]).await.unwrap();
 
-    let help = blocked_help(&client, &core, file, problem, Value::Null).await;
+    let help = blocked_help(&client, &core, file, names, problem, Value::Null).await;
     assert_eq!(refused(&client, "agent.connect", json!({})).await, help);
     refused(&client, "agent.send", json!({ "text": "hello" })).await;
     assert_eq!(call(&client, "agent.status", json!({})).await["connected"], Value::Null);
@@ -872,10 +881,10 @@ async fn a_block_in(file: &str, config_dir: bool, problem: &str) {
     let chats = call(&client, "agent.chats", json!({})).await;
     let shown = call(&client, "agent.chat", json!({ "chatId": chat })).await;
 
-    write(&core, file, &block());
+    write(&core, file, content);
     // Without asking for the status first: `send` looks by itself.
     let why = refused(&client, "agent.send", json!({ "text": "hello", "chatId": chat })).await;
-    assert_eq!(why, blocked_help(&client, &core, file, problem, json!("claude-code")).await);
+    assert_eq!(why, blocked_help(&client, &core, file, names, problem, json!("claude-code")).await);
     assert_eq!(refused(&client, "agent.send", json!({ "text": "hello" })).await, why);
     assert_eq!(refused(&client, "agent.connect", json!({})).await, why);
     assert_eq!(core.prompts().len(), 1, "no reply process");
@@ -928,6 +937,129 @@ async fn an_env_block_in_the_stored_company_rules_in_the_config_dir_is_refused()
 #[tokio::test]
 async fn an_env_block_in_the_stored_sign_in_rules_is_refused() {
     a_block_in("home/.claude/state/hybrid-settings.json", false, "blocked-company").await;
+}
+
+// The system's own company folder cannot be written by a test: the stored copy
+// stands for every company file (`files.rs` covers each).
+#[tokio::test]
+async fn a_company_helper_is_refused() {
+    let content = format!(r#"{{"policyHelper":{{"path":"{INSIDE}"}}}}"#);
+    a_refusal("home/.claude/remote-settings.json", false, "blocked-company", &content, "`policyHelper`").await;
+}
+
+#[tokio::test]
+async fn a_block_written_inside_company_helpers_is_refused() {
+    let content = format!(r#"{{"policyHelpers":{{"a":{}}}}}"#, block());
+    a_refusal("config/remote-settings.json", true, "blocked-company", &content, "`policyHelpers`").await;
+}
+
+// -------------------------------------------------------- Omarchy's accounts
+
+#[cfg(unix)]
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A core whose `claude` is a stand-in for Omarchy's launcher, with a switcher
+/// that answers with the file `answer` and a made-up account list.
+#[cfg(unix)]
+fn omarchy() -> Core {
+    let mut core = core_with(false);
+    core.claude_bin = core.path("claude");
+    core.env.push(("XDG_STATE_HOME".into(), core.path("state").display().to_string()));
+    script(&core.claude_bin, &format!("# stands for: exec omarchy-agent-account-exec claude\nexec '{}' \"$@\"", fake_agent().display()));
+    let answer = core.path("answer");
+    script(&core.path("path").join("omarchy-agent-account-home"), &format!("exec /bin/cat '{}'", answer.display()));
+    use_account(&core, "main", "");
+    core
+}
+
+#[cfg(unix)]
+fn use_account(core: &Core, id: &str, folder: &str) {
+    write(core, "state/omarchy/agents/accounts/claude.json", &format!(r#"{{"active":"{id}","accounts":[]}}"#));
+    write(core, "answer", &format!("{folder}\n"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chat_stays_with_its_account() {
+    const OTHER: &str = "This chat was started with another Claude account";
+    let mut core = omarchy();
+    let client = core.start().await;
+    call(&client, "agent.connect", json!({})).await;
+    let (chat, reply) = send(&client, None, "hello").await;
+    assert_eq!(finished(&client, &chat, &reply).await["state"], "done");
+    for run in core.runs() {
+        let env = run["env"].to_string();
+        assert!(env.contains("OMARCHY_AGENT_CLAUDE_HOME") && !env.contains("CLAUDE_CONFIG_DIR"), "{run}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Another account, whose sign-in the switch moved into the main folder.
+    use_account(&core, "second", "");
+    let (log, shown) = (network_log(&client).await, call(&client, "agent.chat", json!({ "chatId": chat })).await);
+    let chats = call(&client, "agent.chats", json!({})).await;
+    let why = refused(&client, "agent.send", json!({ "text": "hello", "chatId": chat })).await;
+    assert!(why.starts_with(OTHER), "{why}");
+    assert_eq!(core.prompts().len(), 1, "no reply process");
+    assert_eq!(network_log(&client).await, log, "no network entry");
+    assert_eq!(call(&client, "agent.chats", json!({})).await, chats);
+    assert_eq!(call(&client, "agent.chat", json!({ "chatId": chat })).await, shown);
+
+    // A new chat is the second account's own; the first one works again later.
+    let (other, reply) = send(&client, None, "hello").await;
+    assert_eq!(finished(&client, &other, &reply).await["state"], "done");
+    use_account(&core, "main", "");
+    assert!(refused(&client, "agent.send", json!({ "text": "hello", "chatId": other })).await.starts_with(OTHER));
+    let (_, reply) = send(&client, Some(&chat), "hello").await;
+    assert_eq!(finished(&client, &chat, &reply).await["state"], "done");
+    assert_eq!(call(&client, "agent.delete", json!({ "chatId": other })).await["agentCopyDeleted"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_active_account_is_checked_and_no_answer_refuses() {
+    let mut core = omarchy();
+    let second = core.path("second").display().to_string();
+    write(&core, "second/keep", "");
+    use_account(&core, "second", &second);
+    let client = core.start().await;
+    call(&client, "agent.connect", json!({})).await;
+    let (chat, reply) = send(&client, None, "hello").await;
+    assert_eq!(finished(&client, &chat, &reply).await["state"], "done");
+    assert!(core.prompts()[0]["env"].to_string().contains("CLAUDE_CONFIG_DIR"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let log = network_log(&client).await;
+    let shown = call(&client, "agent.chat", json!({ "chatId": chat })).await;
+
+    // A block in that account's folder.
+    write(&core, "second/.claude.json", &block());
+    let why = blocked_help(&client, &core, "second/.claude.json", "`env`", "blocked-settings", json!("claude-code")).await;
+    assert_eq!(refused(&client, "agent.send", json!({ "text": "hello", "chatId": chat })).await, why);
+    std::fs::remove_file(core.path("second/.claude.json")).unwrap();
+
+    // A switcher that cannot answer: not even the version is asked.
+    std::fs::remove_file(core.path("answer")).unwrap();
+    let runs = core.runs().len();
+    let status = call(&client, "agent.status", json!({})).await;
+    let agent = claude(&status);
+    assert_eq!((&agent["usable"], &agent["problem"], &agent["version"]), (&json!(false), &json!("blocked-settings"), &Value::Null), "{agent}");
+    assert_eq!(agent["helpUrl"], REFUSAL_URL, "{agent}");
+    let why = agent["help"].as_str().unwrap();
+    assert!(why.contains("which Claude account is in use"), "{why}");
+    assert_eq!(refused(&client, "agent.connect", json!({})).await, why);
+    assert_eq!(refused(&client, "agent.send", json!({ "text": "hello" })).await, why);
+    assert_eq!(refused(&client, "agent.send", json!({ "text": "hello", "chatId": chat })).await, why);
+    assert_eq!(core.runs().len(), runs, "nothing started");
+    assert_eq!(network_log(&client).await, log, "no network entry");
+    assert_eq!(call(&client, "agent.chat", json!({ "chatId": chat })).await, shown);
+
+    // Delete still cleans the chat's own account.
+    assert_eq!(call(&client, "agent.delete", json!({ "chatId": chat })).await["agentCopyDeleted"], true);
+    assert_eq!(core.runs().last().map(|r| args(r)[0].clone()).as_deref(), Some("purge"));
+    assert!(core.runs().last().unwrap()["env"].to_string().contains("CLAUDE_CONFIG_DIR"));
 }
 
 #[tokio::test]

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use super::{Agent, Detection, End, Step, Turn};
+use super::{Account, Agent, Detection, End, Step, Turn};
 use crate::core::{blocking, str_param, Core};
 use crate::recording::{new_id, now_ms};
 use crate::util::{lock, write_atomic};
@@ -64,6 +64,9 @@ struct Chat {
     /// Which agent this chat talks to (its session id means nothing to another).
     agent: String,
     session: Option<String>,
+    /// The agent's account the chat was started with; none in older chats.
+    #[serde(default)]
+    account: Option<Account>,
     created_at: u64,
     updated_at: u64,
     messages: Vec<Message>,
@@ -393,7 +396,7 @@ impl Core {
             let d = Self::detect(a).await?;
             agents.push(json!({
                 "id": a.id(), "name": a.name(), "found": d.found, "version": d.version, "usable": d.usable,
-                "problem": d.problem, "help": d.help, "helpUrl": a.help_url(),
+                "problem": d.problem, "help": d.help, "helpUrl": a.help_url(d.problem),
                 "destination": a.destination(), "notice": a.notice(),
             }));
         }
@@ -495,12 +498,16 @@ impl Core {
         let agent = self.connected().await?.ok_or_else(|| RpcError::failed("No agent is connected. Connect one first (agent.connect)."))?;
         Self::require_usable(&agent).await?;
 
+        let asked = agent.clone();
+        let account = blocking(move || Ok(asked.account())).await?.map_err(RpcError::failed)?;
+
         let now = now_ms();
         let mut chat = old.unwrap_or_else(|| Chat {
             id: chat_id.clone(),
             title: title_of(&text),
             agent: agent.id().to_string(),
             session: None,
+            account: Some(account.clone()),
             created_at: now,
             updated_at: now,
             messages: Vec::new(),
@@ -510,6 +517,14 @@ impl Core {
         if chat.agent != agent.id() {
             return Err(RpcError::failed("This chat belongs to another agent. Start a new chat."));
         }
+        if !chat.account.clone().unwrap_or_else(|| agent.earlier_account()).same(&account) {
+            return Err(RpcError::failed(
+                "This chat was started with another Claude account, so nothing was sent. Switch back to that \
+                 account to continue it, or start a new chat.",
+            ));
+        }
+        // The folder of an account can change; the newest one is kept.
+        chat.account = Some(account.clone());
         let message = |role, text: String, state| Message { id: new_id(), role, text, at: now, state, error: None };
         let question = message(Role::User, text.clone(), MessageState::Done);
         let answer = message(Role::Agent, String::new(), MessageState::Streaming);
@@ -527,7 +542,7 @@ impl Core {
         }
         let chat_dir = files_dir(&data, &chat_id).map_err(RpcError::failed)?;
         save(&data, &mut chat).map_err(RpcError::failed)?;
-        let turn = Turn { chat_dir, text, system_prompt: SKILLS.join("\n\n"), session: chat.session.clone() };
+        let turn = Turn { chat_dir, text, system_prompt: SKILLS.join("\n\n"), session: chat.session.clone(), account };
         let chat = Arc::new(Mutex::new(chat));
         if let Some(r) = lock(&self.agent.state).running.as_mut() {
             r.chat = Some(chat.clone());
@@ -569,7 +584,8 @@ impl Core {
         let (copy_deleted, note) = blocking(move || {
             let forgotten = match &agent {
                 _ if late.is_some() => Err("The reply did not stop in time.".to_string()),
-                Some(a) => files_dir(&data, &chat_id).and_then(|dir| a.forget(&dir)),
+                Some(a) => files_dir(&data, &chat_id)
+                    .and_then(|dir| a.forget(&dir, &chat.account.clone().unwrap_or_else(|| a.earlier_account()))),
                 None => Err("Its agent is not known any more.".to_string()),
             };
             std::fs::remove_dir_all(chats_dir(&data).join(&chat_id)).map_err(|e| format!("Could not delete the chat: {e}"))?;
@@ -600,6 +616,13 @@ mod tests {
         turns: Mutex<Vec<Turn>>,
         unusable: AtomicBool,
         keeps_copy: AtomicBool,
+        /// The account in use, empty = the usual one.
+        account: Mutex<String>,
+        forgotten: Mutex<Vec<Account>>,
+    }
+
+    fn account(folder: &str) -> Account {
+        Account { folder: folder.into(), id: None }
     }
 
     impl Agent for Fake {
@@ -609,8 +632,14 @@ mod tests {
         fn name(&self) -> &'static str {
             "Fake"
         }
-        fn help_url(&self) -> &'static str {
+        fn help_url(&self, _: Option<&str>) -> &'static str {
             "https://example.invalid"
+        }
+        fn account(&self) -> Result<Account, String> {
+            Ok(account(&lock(&self.account)))
+        }
+        fn earlier_account(&self) -> Account {
+            account("")
         }
         fn destination(&self) -> &'static str {
             "example.invalid (fake)"
@@ -638,7 +667,8 @@ mod tests {
                 End::Done
             }
         }
-        fn forget(&self, chat_dir: &Path) -> Result<(), String> {
+        fn forget(&self, chat_dir: &Path, account: &Account) -> Result<(), String> {
+            lock(&self.forgotten).push(account.clone());
             assert!(chat_dir.is_absolute() && chat_dir.is_dir());
             if self.keeps_copy.load(Ordering::SeqCst) {
                 Err("No cleanup.".into())
@@ -851,6 +881,47 @@ mod tests {
         assert_eq!(log.len(), 30);
     }
 
+    #[tokio::test]
+    async fn a_chat_belongs_to_the_account_it_was_started_with() {
+        let root = tempfile::tempdir().unwrap();
+        let (core, fake) = with_fake(root.path());
+        call(&core, "agent.connect", json!({})).await.unwrap();
+        *lock(&fake.account) = "/accounts/second".into();
+        let id = call(&core, "agent.send", json!({ "text": "hello" })).await.unwrap()["chatId"].clone();
+        let before = finished(&core, &id).await;
+        let saved = std::fs::read(chat_file(core.data_dir(), id.as_str().unwrap())).unwrap();
+
+        *lock(&fake.account) = String::new();
+        let mut events = core.subscribe();
+        let refused = call(&core, "agent.send", json!({ "text": "again", "chatId": id })).await.unwrap_err();
+        assert!(refused.message.contains("another Claude account"), "{}", refused.message);
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+        assert!(events.try_recv().is_err(), "nothing logged, no event");
+        assert_eq!(std::fs::read(chat_file(core.data_dir(), id.as_str().unwrap())).unwrap(), saved);
+        assert_eq!(call(&core, "agent.chat", json!({ "chatId": id })).await.unwrap(), before);
+        assert!(lock(&core.agent.state).running.is_none());
+
+        // A chat from before accounts were noted belongs to the usual one.
+        let mut old = load(core.data_dir(), id.as_str().unwrap()).unwrap();
+        old.account = None;
+        save(core.data_dir(), &mut old).unwrap();
+        *lock(&fake.account) = "/accounts/second".into();
+        assert!(call(&core, "agent.send", json!({ "text": "again", "chatId": id })).await.is_err());
+        *lock(&fake.account) = String::new();
+        call(&core, "agent.send", json!({ "text": "again", "chatId": id })).await.unwrap();
+        finished(&core, &id).await;
+        assert_eq!(load(core.data_dir(), id.as_str().unwrap()).unwrap().account, Some(account("")));
+
+        // Delete goes to the chat's account, whichever is in use.
+        *lock(&fake.account) = "/accounts/second".into();
+        let other = call(&core, "agent.send", json!({ "text": "hello" })).await.unwrap()["chatId"].clone();
+        finished(&core, &other).await;
+        *lock(&fake.account) = String::new();
+        call(&core, "agent.delete", json!({ "chatId": other })).await.unwrap();
+        call(&core, "agent.delete", json!({ "chatId": id })).await.unwrap();
+        assert_eq!(*lock(&fake.forgotten), [account("/accounts/second"), account("")]);
+    }
+
     #[test]
     fn a_crashed_reply_is_stopped_at_start() {
         let root = tempfile::tempdir().unwrap();
@@ -861,6 +932,7 @@ mod tests {
             title: "t".into(),
             agent: DEFAULT_AGENT.into(),
             session: None,
+            account: None,
             created_at: 1,
             updated_at: 1,
             messages: vec![Message { id: new_id(), role: Role::Agent, text: "half".into(), at: 1, state: MessageState::Streaming, error: None }],
