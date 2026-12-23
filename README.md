@@ -83,11 +83,18 @@ and the calendar server you configure. No telemetry, no accounts.
 
 **Agent chat** (`agent.*`) is off until you connect your own Claude Code
 (`ltc agent connect`). Then each message you send goes to Anthropic through your
-own Claude account, and only when you send one. The agent gets the chat and a
-built-in instruction text, has no tools and cannot read your meetings. Each
-message is noted in the network log (time and destination, not the text). Chats
-are stored on this computer; `ltc agent delete` removes one, and Claude Code's
-own copy of it where possible.
+own Claude account, and only when you send one. The core gives the agent the
+chat and a built-in instruction text; it has no tools and cannot read your
+meetings. Claude Code adds basic details to each request, such as the chat
+folder's full path (it normally contains your computer user name), the system
+version, the date, a device id and a note identifying your account. If a company
+manages Claude Code, its rules still apply and it can see messages. Signing in
+with an API key, another server or a cloud provider is not supported: Claude Code
+only gets a short list of environment variables (home, path, temporary files,
+language, proxy, certificates, the Windows system ones and `CLAUDE_CONFIG_DIR`).
+Each message is noted in the network log (time and destination, not the text); if
+it cannot be noted, it is not sent. Chats are stored on this computer;
+`ltc agent delete` removes one, and Claude Code's own copy of it where possible.
 
 ## Layout
 
