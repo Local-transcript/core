@@ -84,8 +84,13 @@ and the calendar server you configure. No telemetry, no accounts.
 **Agent chat** (`agent.*`) is off until you connect your own Claude Code
 (`ltc agent connect`). Then each message you send goes to Anthropic through your
 own Claude account, and only when you send one. The core gives the agent the
-chat and a built-in instruction text; it has no tools and cannot read your
-meetings. Claude Code adds basic details to each request, such as the chat
+chat and a built-in instruction text; it has no tools of its own and cannot read
+your meetings. An app that can show it may also offer one group of actions, the
+look: once you allow it (`agent.setSwitch`), the agent can read the look, change
+it, use a ready-made or saved one and save it under a new name. Then the current
+look and the names of your saved looks go to Anthropic too, when it asks for
+them. Each change is a line in the chat with Undo. Without that app, such as with
+`ltc`, the reply is text only. Claude Code adds basic details to each request, such as the chat
 folder's full path (it normally contains your computer user name), the system
 version, the date, a device id and a note identifying your account. If a company
 manages Claude Code, its rules still apply and it can see messages. A proxy that

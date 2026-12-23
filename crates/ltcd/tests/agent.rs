@@ -1142,3 +1142,119 @@ async fn a_reply_that_uses_a_search_fails_at_once() {
     assert_eq!(m["text"], "This is ", "{m}");
     gone(&[core.prompts()[0]["pid"].as_u64().unwrap()], Duration::from_secs(1)).await;
 }
+
+/// `agent.send` from an app that can show what the look actions do.
+async fn ask(client: &Client, message: &str) -> (String, Value) {
+    let sent = call(client, "agent.send", json!({ "text": format!("{message} {SECRET}"), "can": ["look"] })).await;
+    let chat = sent["chatId"].as_str().unwrap().to_string();
+    let reply = finished(client, &chat, sent["replyId"].as_str().unwrap()).await;
+    (chat, reply)
+}
+
+/// (name, status) of the reply's lines.
+fn lines(reply: &Value) -> Vec<(String, String)> {
+    let actions = reply["actions"].as_array().cloned().unwrap_or_default();
+    actions.iter().map(|a| (a["name"].as_str().unwrap().into(), a["status"].as_str().unwrap().into())).collect()
+}
+
+async fn allow(client: &Client) {
+    let status = call(client, "agent.setSwitch", json!({ "group": "look", "on": true })).await;
+    assert_eq!(status["switches"]["look"], true, "{status}");
+}
+
+/// What every `act:` mode of the fake agent leaves behind.
+#[tokio::test]
+#[allow(clippy::type_complexity)] // one table of cases
+async fn each_look_action_mode_of_the_fake_agent() {
+    let (core, client) = connected().await;
+    let status = call(&client, "agent.status", json!({})).await;
+    assert_eq!((&status["actions"], &status["switches"]["look"]), (&json!(["look"]), &Value::Null), "{status}");
+    allow(&client).await;
+    // (mode, the reply's end, its lines, a part of its error)
+    let done = |name: &'static str| (name, "done");
+    let refused = |name: &'static str| (name, "refused");
+    let limit = "at most 10 actions";
+    let not_ours = "tried something other than this app's actions";
+    let five = [done("set"); 5];
+    let cases: &[(&str, &str, &[(&str, &str)], &str)] = &[
+        ("good", "done", &[done("set")], ""),
+        ("dark", "done", &[done("use")], ""),
+        ("two", "done", &[done("set"), done("set")], ""),
+        ("save", "done", &[done("save")], ""),
+        ("save", "done", &[refused("save")], ""),
+        ("bad-value", "done", &[refused("set")], ""),
+        ("unreadable", "done", &[refused("set")], ""),
+        ("taken", "done", &[refused("save")], ""),
+        ("three-refusals", "failed", &[refused("set"); 3], "after 3 actions"),
+        ("limit-changes", "failed", &five, limit),
+        ("limit-saves", "failed", &[done("save")], limit),
+        ("limit-actions", "failed", &[], limit),
+        ("unknown-tool", "failed", &[], not_ours),
+        ("unknown-field", "failed", &[], not_ours),
+        ("wrong-type", "failed", &[], not_ours),
+        ("after-end", "done", &[], ""),
+        ("fail-after", "failed", &[done("set")], "could not finish"),
+        ("company", "done", &[("unavailable", "failed")], ""),
+    ];
+    for (mode, state, expected, error) in cases {
+        // Each case from the standard look.
+        call(&client, "look.set", json!({ "changes": {}, "partial": false })).await;
+        let before = call(&client, "look.get", json!({})).await["look"].clone();
+        let (_, reply) = ask(&client, &format!("act:{mode}")).await;
+        assert_eq!(reply["state"], *state, "{mode}: {reply}");
+        assert_eq!(lines(&reply), expected.iter().map(|(n, s)| (n.to_string(), s.to_string())).collect::<Vec<_>>(), "{mode}: {reply}");
+        assert!(reply["error"].as_str().unwrap_or("").contains(error), "{mode}: {reply}");
+        // Only a done change moves the look.
+        let changed = expected.iter().any(|(n, s)| matches!(*n, "set" | "use") && *s == "done");
+        assert_eq!(call(&client, "look.get", json!({})).await["look"] != before, changed, "{mode}");
+    }
+    assert!(core.prompts().iter().all(|run| value_of(run, "--mcp-config").is_some()));
+}
+
+#[tokio::test]
+async fn without_can_and_with_the_switch_off_nothing_changes() {
+    let (core, client) = connected().await;
+    let before = call(&client, "look.get", json!({})).await;
+
+    // An app from before the actions: the same request and the same answer as ever.
+    let (chat, reply) = send(&client, None, "act:good").await;
+    let reply = finished(&client, &chat, &reply).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    assert_eq!(reply["text"], "I can only answer in text here.");
+    assert!(reply.get("actions").is_none(), "{reply}");
+    let run = core.prompts().pop().unwrap();
+    for option in ["--input-format", "--mcp-config", "--allowedTools"] {
+        assert!(value_of(&run, option).is_none(), "{option}");
+    }
+    assert!(value_of(&run, "--system-prompt").unwrap().contains("You cannot change how the app looks"));
+    // Also when the user allowed look changes earlier in a newer app.
+    allow(&client).await;
+    let (chat, reply) = send(&client, Some(&chat), "act:good").await;
+    assert!(finished(&client, &chat, &reply).await.get("actions").is_none());
+    assert_eq!(call(&client, "look.get", json!({})).await, before);
+
+    // Switched off: the call is answered "off" and nothing is read or changed.
+    call(&client, "agent.setSwitch", json!({ "group": "look", "on": false })).await;
+    let (_, reply) = ask(&client, "act:two").await;
+    assert_eq!(lines(&reply), [("set".to_string(), "off".to_string()), ("set".to_string(), "off".to_string())], "{reply}");
+    assert_eq!(call(&client, "look.get", json!({})).await, before);
+}
+
+#[tokio::test]
+async fn done_actions_and_their_undo_survive_a_failed_reply_and_a_restart() {
+    let (mut core, client) = connected().await;
+    allow(&client).await;
+    let (chat, reply) = ask(&client, "act:fail-after").await;
+    assert_eq!(reply["state"], "failed");
+    let line = &reply["actions"][0];
+    assert_eq!((&line["undoable"], &line["text"]), (&json!(true), &json!("Look changed: corners")), "{reply}");
+    core.shutdown(&client).await;
+    let client = core.start().await;
+    let stored = message(&client, &chat, reply["id"].as_str().unwrap()).await;
+    assert_eq!(stored["actions"][0], *line);
+    assert_eq!(call(&client, "agent.status", json!({})).await["switches"]["look"], true);
+    call(&client, "look.undo", json!({ "change": line["change"] })).await;
+    let after = message(&client, &chat, reply["id"].as_str().unwrap()).await;
+    assert_eq!((&after["actions"][0]["status"], &after["actions"][0]["undoable"]), (&json!("undone"), &json!(false)), "{after}");
+    assert_eq!(call(&client, "look.get", json!({})).await["look"]["corners"], 0);
+}

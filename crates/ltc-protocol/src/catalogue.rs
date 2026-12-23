@@ -292,7 +292,7 @@ pub static EVENTS: &[(&str, &str)] = &[
     ("agent.action", "{chatId, messageId, action}: a line was added or changed (also when `undoable` changes)"),
     ("agent.changed", "{chatId, change: created|updated|deleted}"),
     ("agent.delta", "{chatId, messageId, text, offset}: a piece of a reply; offset = where it starts in that message's text, in UTF-16 code units (JavaScript string indexes)"),
-    ("agent.state", "the agent.status result, after connect and disconnect"),
+    ("agent.state", "the agent.status result, after connect, disconnect and setSwitch"),
     ("network.request", "{at, host, why, sent}: the core went online for something the user asked (also kept in setting `network-log`)"),
     ("core.started", "{version}: sent first on every subscription"),
     ("core.stopping", "{}: the core is shutting down"),
