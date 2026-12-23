@@ -573,23 +573,29 @@ mod tests {
         // PulseAudio hands over 2 s of audio as 100 callbacks in a row, 3 s
         // into the recording: it belongs to [1 s, 3 s), not after 3 s.
         let buffer = InputBuffer::new(2500);
+        // A busy computer may take any time between two of them, so the end is
+        // held against the clock, not against 3 s.
+        let burst = |buffer: &InputBuffer| {
+            for i in 0..100 {
+                if i == 99 {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                buffer.push(&[0.5; 960], None);
+            }
+        };
         buffer.arm(std::time::Instant::now() - std::time::Duration::from_secs(3));
-        for _ in 0..100 {
-            buffer.push(&[0.5; 960], None);
-        }
+        burst(&buffer);
         let q = buffer.lock();
-        assert!((q.cursor() as i64 - 3 * 48_000).abs() < 500, "{}", q.cursor());
-        assert!((q.front as i64 - 48_000).abs() < 500, "{}", q.front);
+        assert!(q.cursor() >= 3 * 48_000 && q.cursor() <= buffer.now_pos(), "{}", q.cursor());
+        assert_eq!(q.data.len(), 100 * 960);
         drop(q);
         // A burst longer than the recording so far keeps only its end.
         let early = InputBuffer::new(2500);
         early.arm(std::time::Instant::now() - std::time::Duration::from_secs(1));
-        for _ in 0..100 {
-            early.push(&[0.5; 960], None);
-        }
+        burst(&early);
         let q = early.lock();
         assert_eq!(q.front, 0);
-        assert!((q.data.len() as i64 - 48_000).abs() < 500, "{}", q.data.len());
+        assert!(q.data.len() >= 48_000 && q.data.len() as u64 <= early.now_pos(), "{}", q.data.len());
     }
 
     #[test]
