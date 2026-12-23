@@ -8,8 +8,9 @@ use super::{fields, read, standard, write, Kind, COLOURS, GROUPS};
 pub(crate) enum Refusal {
     /// An unknown field or a wrong JSON type. From the agent this ends the reply.
     Shape(String),
-    /// A value outside what is allowed: the sentence that says so.
-    Value(String),
+    /// A value outside what is allowed: `exact` names the field for the agent,
+    /// `plain` says it for the person.
+    Value { exact: String, plain: String },
     /// Text would be hard to read: the pairs that fail, in table order.
     Unreadable(Vec<Pair>),
 }
@@ -25,45 +26,44 @@ pub(crate) struct Pair {
 
 pub(crate) const NEEDED: f64 = 4.5;
 
-fn label(name: &str) -> &str {
-    match name {
-        "text" => "Normal text",
-        "muted" => "Secondary text",
-        "faint" => "Placeholder and disabled text",
-        "link" => "Links",
-        "onBar" => "Text on title bars",
-        "onBarSoft" => "Secondary text on dark areas",
-        "barMark" => "Labels on dark areas",
-        "onSelected" => "Selected text",
-        "onButton" => "Button text",
-        "onBrand" => "Text on page heads",
-        "onAccent" => "Text on the main button",
-        "page" => " on the page",
-        "surface" => " on cards",
-        "panel" => " on grey areas",
-        "field" => " in input fields",
-        "wash" => " on warnings",
-        "dots" | "dotsQuiet" => " over the dots",
-        _ => "",
-    }
+/// What would be hard to read, in everyday words.
+fn spot(pair: &Pair) -> String {
+    let what = match pair.text.as_str() {
+        "muted" | "onBarSoft" => "the secondary text",
+        "faint" => "the hint text",
+        "link" => "the links",
+        "barMark" => "the labels",
+        _ => "the text",
+    };
+    let place = match pair.on.as_str() {
+        "page" => "on the page",
+        "surface" => "on cards",
+        "panel" => "on grey areas",
+        "field" => "in input fields",
+        "wash" => "in warnings",
+        "bar" => "on the title bars",
+        "selected" => "in selected items",
+        "button" => "on the buttons",
+        "accent" => "on the main button",
+        "brand" => "on the page heads",
+        "dots" if pair.text == "onBar" => "on the recording screen",
+        "dots" => "on the page heads",
+        _ => "over the dots",
+    };
+    format!("{what} {place}")
 }
 
 impl Refusal {
-    /// The line in the chat, and the error the app gets.
+    /// The line in the chat, and the error the app gets: no ratios and no
+    /// internal names.
     pub fn sentence(&self) -> String {
         match self {
-            Refusal::Shape(why) | Refusal::Value(why) => format!("Look not changed: {why}."),
+            // A shape is only ever told to a program.
+            Refusal::Shape(why) | Refusal::Value { plain: why, .. } => format!("Look not changed: {why}."),
             Refusal::Unreadable(pairs) => {
-                let shown: Vec<String> = pairs
-                    .iter()
-                    .take(3)
-                    .map(|p| format!("{}{} has {:.2}:1", label(&p.text), label(&p.on), p.ratio))
-                    .collect();
-                let more = match pairs.len().saturating_sub(3) {
-                    0 => String::new(),
-                    n => format!(" and {n} more"),
-                };
-                format!("Look not changed: the text would be hard to read. {}{more}, at least {NEEDED}:1 is needed.", shown.join(", "))
+                let first = pairs.first().map_or_else(|| "the text".into(), spot);
+                let more = if pairs.len() > 1 { " So would some other text." } else { "" };
+                format!("Look not changed: {first} would be too hard to read.{more}")
             }
         }
     }
@@ -76,7 +76,7 @@ impl Refusal {
                 "pairs": pairs.iter().take(3).map(|p| json!({ "text": p.text, "on": p.on, "ratio": p.ratio, "needed": NEEDED })).collect::<Vec<_>>(),
                 "more": pairs.len().saturating_sub(3),
             }),
-            Refusal::Shape(why) | Refusal::Value(why) => json!({ "error": "refused", "reason": why }),
+            Refusal::Shape(why) | Refusal::Value { exact: why, .. } => json!({ "error": "refused", "reason": why }),
         }
     }
 }
@@ -132,6 +132,24 @@ fn expected(path: &str, kind: Kind) -> String {
     }
 }
 
+/// [`expected`] for the person.
+fn plain(path: &str, kind: Kind) -> String {
+    match (path, kind) {
+        (_, Kind::Number { min, max, .. }) => {
+            let what = match path {
+                "frame" => "frames",
+                "shadow.depth" => "shadow",
+                other => other,
+            };
+            format!("{what} can be {min} to {max}")
+        }
+        ("base", _) => "the look can be light or dark".into(),
+        ("shadow.kind", _) => "the shadow can be hard, soft or none".into(),
+        (_, Kind::Choice(_)) => "the app does not have that font".into(),
+        _ => "that is not a colour the app can use".into(),
+    }
+}
+
 /// `base` (a stored look) with `changes` written over it. All or nothing; a
 /// wrong shape wins over a wrong value, wherever it is.
 pub(crate) fn merged(base: &Value, changes: &Value) -> Result<Value, Refusal> {
@@ -156,7 +174,7 @@ pub(crate) fn merged(base: &Value, changes: &Value) -> Result<Value, Refusal> {
         if path == "format" {
             match value.as_u64() {
                 Some(super::FORMAT) => continue,
-                Some(_) => wrong = wrong.or(Some("this app's looks have format 1".to_string())),
+                Some(_) => wrong = wrong.or(Some(("this app's looks have format 1".to_string(), "that look was made for another version of the app".to_string()))),
                 None => return shape("format must be a number".into()),
             }
             continue;
@@ -167,11 +185,11 @@ pub(crate) fn merged(base: &Value, changes: &Value) -> Result<Value, Refusal> {
         }
         match valid(*kind, value) {
             Some(v) => checked.push((path, v)),
-            None => wrong = wrong.or(Some(expected(&path, *kind))),
+            None => wrong = wrong.or(Some((expected(&path, *kind), plain(&path, *kind)))),
         }
     }
-    if let Some(why) = wrong {
-        return Err(Refusal::Value(why));
+    if let Some((exact, plain)) = wrong {
+        return Err(Refusal::Value { exact, plain });
     }
     let mut look = if base.is_object() { base.clone() } else { Value::Object(Map::new()) };
     for (path, value) in checked {
@@ -373,8 +391,8 @@ mod tests {
         let pairs = unreadable(&yellow);
         assert_eq!(pairs.len(), 7, "{pairs:?}");
         let why = Refusal::Unreadable(pairs);
-        assert!(why.sentence().starts_with("Look not changed: the text would be hard to read. Normal text on the page has 1.00:1"), "{}", why.sentence());
-        assert!(why.sentence().contains("and 4 more"), "{}", why.sentence());
+        assert_eq!(why.sentence(), "Look not changed: the text on the page would be too hard to read. So would some other text.");
+        assert_eq!(why.data()["pairs"][0]["ratio"], json!(1.0));
         assert_eq!(why.data()["pairs"].as_array().unwrap().len(), 3);
         // The dot pairs count only while dots are on.
         let pale = merged(&look, &json!({ "colors": { "dots": "#101010" } })).unwrap();
@@ -415,7 +433,7 @@ mod tests {
         shape(json!({ "base": "blue", "extra": 1 }));
         let value = |changes: Value, says: &str| {
             let out = merged(&look, &changes);
-            assert!(matches!(&out, Err(Refusal::Value(why)) if why.contains(says)), "{changes} {out:?}");
+            assert!(matches!(&out, Err(Refusal::Value { exact, .. }) if exact.contains(says)), "{changes} {out:?}");
         };
         value(json!({ "corners": 21 }), "corners can be 0 to 20");
         value(json!({ "corners": 4, "frame": 0.5 }), "frame can be 1 to 4");

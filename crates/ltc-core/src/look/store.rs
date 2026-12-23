@@ -171,7 +171,7 @@ impl Looks {
             None => File::default(),
         };
         if file.current.is_none() {
-            file.current = Some(self.converted());
+            file.current = Some(self.converted()?);
             if let Err(e) = self.store(&mut file) {
                 eprintln!("ltcd: {}", e.sentence());
             }
@@ -179,12 +179,18 @@ impl Looks {
         Ok(file)
     }
 
-    /// For reading only: the standard look while the file cannot be read.
+    /// What is read while the looks cannot be: the standard look and nothing else.
+    fn unread() -> File {
+        File { current: Some(Self::standard()), ..File::default() }
+    }
+
+    fn standard() -> Current {
+        Current { look: super::standard(), name: None, id: None, agent: false }
+    }
+
+    /// For reading only.
     fn load_or_standard(&self) -> File {
-        self.load().unwrap_or_else(|_| File {
-            current: Some(Current { look: super::standard(), name: None, id: None, agent: false }),
-            ..File::default()
-        })
+        self.load().unwrap_or_else(|_| Self::unread())
     }
 
     fn store(&self, file: &mut File) -> Result<(), Fail> {
@@ -201,18 +207,22 @@ impl Looks {
         write_atomic(&path, &bytes, Some(0o600)).map_err(failed)
     }
 
-    fn converted(&self) -> Current {
-        let settings = crate::settings::load(&self.dir, &self.key);
+    fn converted(&self) -> Result<Current, Fail> {
+        let settings = crate::settings::try_load(&self.dir, &self.key).map_err(|e| {
+            eprintln!("ltcd: could not read the settings for the first look: {e}");
+            Fail::Io(CANNOT_READ.into())
+        })?;
         // The app keeps the setting as JSON in a string.
         let raw = match settings.get("appearance") {
             Some(Value::String(text)) => serde_json::from_str(text).unwrap_or_default(),
             other => other.cloned().unwrap_or_default(),
         };
-        Current { look: ready::from_appearance(&raw), name: None, id: None, agent: false }
+        Ok(Current { look: ready::from_appearance(&raw), name: None, id: None, agent: false })
     }
 
-    fn current(&self, file: &File) -> Current {
-        file.current.clone().unwrap_or_else(|| self.converted())
+    /// [`Looks::load`] always fills it.
+    fn current(file: &File) -> Current {
+        file.current.clone().unwrap_or_else(Self::standard)
     }
 
     /// The look on screen; true when it is the standard one because a newer
@@ -228,7 +238,7 @@ impl Looks {
     }
 
     fn view(&self, file: &File) -> Value {
-        let current = self.current(file);
+        let current = Self::current(file);
         let (look, fallback) = Self::shown(&current);
         let mut out = json!({ "look": look, "rev": file.rev });
         if let Some(name) = current.name {
@@ -249,9 +259,18 @@ impl Looks {
         self.load().ok().map(|file| file.rev)
     }
 
+    /// `unread: true` while the look (or the settings it comes from) cannot be
+    /// read: what is shown then is not the user's look.
     pub fn get(&self) -> Value {
         let _guard = lock(&LOCK);
-        self.view(&self.load_or_standard())
+        match self.load() {
+            Ok(file) => self.view(&file),
+            Err(_) => {
+                let mut out = self.view(&Self::unread());
+                out["unread"] = true.into();
+                out
+            }
+        }
     }
 
     /// The change Undo would take back, and those already undone.
@@ -263,7 +282,7 @@ impl Looks {
 
     /// Make `next` the look, keeping the one before. No difference, no change.
     fn apply(&self, file: &mut File, mut next: Current, line: Option<Line>) -> Result<Done, Fail> {
-        let before = self.current(file);
+        let before = Self::current(file);
         let changed = words(&Self::shown(&before).0, &effective(&next.look));
         if changed.is_empty() {
             // Only its name may be news (using a look that is already on screen).
@@ -296,7 +315,7 @@ impl Looks {
     pub fn set(&self, changes: &Value, partial: bool, line: Option<Line>) -> Result<Done, Fail> {
         let _guard = lock(&LOCK);
         let mut file = self.load()?;
-        let current = self.current(&file);
+        let current = Self::current(&file);
         let base = match (partial, Self::shown(&current)) {
             (false, _) => super::standard(),
             (true, (standard, true)) => standard,
@@ -324,7 +343,7 @@ impl Looks {
     pub fn list(&self) -> Value {
         let _guard = lock(&LOCK);
         let file = self.load_or_standard();
-        let active = Self::shown(&self.current(&file)).0;
+        let active = Self::shown(&Self::current(&file)).0;
         Value::Array(
             Self::all(&file)
                 .into_iter()
@@ -341,7 +360,7 @@ impl Looks {
         let (id, name, _, look) = Self::all(&file)
             .into_iter()
             .find(|l| l.0 == id)
-            .ok_or_else(|| Fail::No("There is no look with that id.".into()))?;
+            .ok_or_else(|| Refusal::Value { exact: "there is no look with that id".into(), plain: "there is no such look".into() })?;
         let done = self.apply(&mut file, Current { look, name: Some(name.clone()), id: Some(id), agent: false }, line)?;
         Ok((done, name))
     }
@@ -356,7 +375,7 @@ impl Looks {
             return Err(Fail::No("The look was changed again since, so this cannot be undone.".into()));
         }
         let Some(entry) = file.history.pop() else { return Err(Fail::No("There is nothing to undo.".into())) };
-        let changed = words(&Self::shown(&self.current(&file)).0, &effective(&entry.before.look));
+        let changed = words(&Self::shown(&Self::current(&file)).0, &effective(&entry.before.look));
         file.rev += 1;
         file.undone.push(entry.change);
         let extra = file.undone.len().saturating_sub(UNDONE);
@@ -382,8 +401,11 @@ impl Looks {
         }
         let lower = name.to_lowercase();
         let taken = |n: &str| n.to_lowercase() == lower;
-        if ready::all().iter().any(|(_, n, _)| taken(n)) || taken(LAST_NAME) {
-            return Err(Fail::No(format!("{name} is the name of a look the app has itself.")));
+        if ready::all().iter().any(|(_, n, _)| taken(n)) {
+            return Err(Fail::No(format!("{name} is a ready-made look. Choose another name.")));
+        }
+        if taken(LAST_NAME) {
+            return Err(Fail::No(format!("The app uses the name {name} itself. Choose another name.")));
         }
         let same = file.own.iter().position(|o| taken(&o.name) && Some(o.id.as_str()) != but);
         Ok((name, same))
@@ -394,7 +416,7 @@ impl Looks {
         let _guard = lock(&LOCK);
         let mut file = self.load()?;
         let (name, same) = Self::name(&file, name, None)?;
-        let mut current = self.current(&file);
+        let mut current = Self::current(&file);
         let id = match same {
             Some(_) if !replace => return Err(Fail::No(format!("There is already a look called {name}."))),
             Some(i) => {
@@ -621,6 +643,45 @@ mod tests {
         assert!(l.save("Zażółć 🎨", false).is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn settings_that_cannot_be_read_are_converted_later_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let (main, backup) = ("settings.enc", "settings.enc.bak");
+        // What was ever chosen, and which files cannot be read at the first look.
+        for (chosen, blocked) in [
+            (&["#00aa00", "#ffd000"][..], &[main][..]),
+            (&["#00aa00", "#ffd000"], &[main, backup]),
+            (&["#ffd000"], &[main]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let l = looks(dir.path());
+            for brand in chosen {
+                let value = json!(format!(r#"{{"brand":"{brand}"}}"#));
+                crate::settings::set(dir.path(), &l.key, "appearance", value).unwrap();
+            }
+            let mode = |m| {
+                for file in blocked {
+                    std::fs::set_permissions(dir.path().join(file), std::fs::Permissions::from_mode(m)).unwrap();
+                }
+            };
+            mode(0o000);
+            let got = l.get();
+            assert_eq!((&got["look"], &got["unread"]), (&super::super::standard(), &json!(true)), "{blocked:?}");
+            assert_eq!(l.set(&json!({ "corners": 3 }), true, None).unwrap_err().sentence(), CANNOT_READ);
+            assert!(!path(dir.path()).exists(), "nothing was stored");
+            mode(0o600);
+            let got = l.get();
+            assert_eq!(got["look"]["colors"]["brand"], "#ffd000", "{blocked:?}");
+            assert!(got.get("unread").is_none() && path(dir.path()).exists());
+        }
+        // No settings file at all: the standard look, at once.
+        let dir = tempfile::tempdir().unwrap();
+        let got = looks(dir.path()).get();
+        assert_eq!(got["look"], super::super::standard());
+        assert!(got.get("unread").is_none() && path(dir.path()).exists());
+    }
+
     fn kept_names(l: &Looks) -> Vec<Value> {
         l.list().as_array().unwrap().iter().filter(|e| e["readyMade"] == false && e["id"] != LAST_ID).map(|e| e["name"].clone()).collect()
     }
@@ -639,6 +700,7 @@ mod tests {
         let mode = |m| std::fs::set_permissions(path(dir.path()), std::fs::Permissions::from_mode(m)).unwrap();
         mode(0o000);
         assert_eq!(l.get()["look"], super::super::standard());
+        assert_eq!(l.get()["unread"], true);
         assert_eq!(l.list().as_array().unwrap().len(), 5, "ready-made looks only");
         assert_eq!(l.marks(), (None, vec![]));
         let refusals = [
@@ -655,6 +717,7 @@ mod tests {
         }
         mode(0o600);
         assert_eq!(std::fs::read(path(dir.path())).unwrap(), before, "nothing was written");
+        assert!(l.get().get("unread").is_none());
         assert_eq!((corners(&l), kept_names(&l)), (json!(9), vec![json!("Mine")]));
         l.undo(None).unwrap();
         assert_eq!(corners(&l), 7);

@@ -34,6 +34,7 @@ const LOOK_SWITCH: &str = "agent-look";
 /// Raised when the notice about look changes says something new: an older
 /// acceptance then no longer counts.
 const LOOK_NOTICE: u64 = 1;
+const SWITCH_NOT_SAVED: &str = "The switch for look changes could not be saved. Check that the disk has free space, then try again.";
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 /// How long stop, delete, disconnect and shutdown wait for the reply to end.
 const STOP_WAIT: Duration = Duration::from_secs(3);
@@ -468,7 +469,13 @@ impl Core {
         let on = params["on"].as_bool().ok_or_else(|| RpcError::new(codes::INVALID_PARAMS, "on must be true or false"))?;
         let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
         let value = json!({ "on": on, "notice": LOOK_NOTICE });
-        blocking(move || crate::settings::set(&dir, &key, LOOK_SWITCH, value)).await?;
+        blocking(move || {
+            crate::settings::set(&dir, &key, LOOK_SWITCH, value).map_err(|e| {
+                eprintln!("ltcd: {e}");
+                SWITCH_NOT_SAVED.into()
+            })
+        })
+        .await?;
         let status = self.agent_status().await?;
         self.emit("agent.state", status.clone());
         Ok(status)
@@ -896,9 +903,11 @@ mod tests {
         };
         assert_eq!(ask(core.clone(), fake.clone()).await, (true, json!(0)));
         let mut events = core.subscribe();
+        // A late event of the reply before, as on a busy computer.
+        core.emit("agent.changed", json!({ "change": "updated" }));
         let off = call(&core, "agent.setSwitch", json!({ "group": "look", "on": false })).await.unwrap();
         assert_eq!(off["switches"]["look"], false);
-        assert_eq!(events.try_recv().unwrap()["type"], "agent.state");
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e["type"] == "agent.state"));
         assert_eq!(ask(core.clone(), fake.clone()).await, (true, json!(0)));
         allow(&core).await;
         assert_eq!(call(&core, "agent.status", json!({})).await.unwrap()["switches"]["look"], true);
@@ -906,6 +915,20 @@ mod tests {
         // An acceptance of an older notice does not count.
         call(&core, "settings.set", json!({ "key": LOOK_SWITCH, "value": { "on": true, "notice": 0 } })).await.unwrap();
         assert!(call(&core, "agent.status", json!({})).await.unwrap()["switches"]["look"].is_null());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_switch_that_cannot_be_saved_says_so_without_a_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (core, _) = with_fake(root.path());
+        allow(&core).await;
+        let mode = |m| std::fs::set_permissions(&core.ctx.user_dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let error = call(&core, "agent.setSwitch", json!({ "group": "look", "on": false })).await;
+        mode(0o700);
+        assert_eq!(error.unwrap_err().message, SWITCH_NOT_SAVED);
     }
 
     #[tokio::test]

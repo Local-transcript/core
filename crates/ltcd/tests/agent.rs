@@ -1236,7 +1236,7 @@ async fn without_can_and_with_the_switch_off_nothing_changes() {
     // Switched off: the call is answered "off" and nothing is read or changed.
     call(&client, "agent.setSwitch", json!({ "group": "look", "on": false })).await;
     let (_, reply) = ask(&client, "act:two").await;
-    assert_eq!(lines(&reply), [("set".to_string(), "off".to_string()), ("set".to_string(), "off".to_string())], "{reply}");
+    assert_eq!(lines(&reply), [("set".to_string(), "off".to_string())], "one line for the whole reply: {reply}");
     assert_eq!(call(&client, "look.get", json!({})).await, before);
 }
 

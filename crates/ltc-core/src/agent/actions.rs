@@ -19,6 +19,7 @@ const MAX_REFUSALS: u32 = 3;
 /// How many words a line names before "and N more".
 const WORDS: usize = 4;
 
+const OFF: &str = "Look changes are not allowed. You can allow them in Settings, Chat.";
 const TOO_MANY: &str = "The reply was stopped: one reply can do at most 10 actions, of these at most 5 look changes and 1 saved look.";
 const TOO_MANY_REFUSALS: &str = "The reply was stopped after 3 actions that could not be done.";
 
@@ -105,6 +106,8 @@ pub(super) struct Gate {
     changes: u32,
     saves: u32,
     refusals: u32,
+    /// The reply has its line about look changes being off.
+    told_off: bool,
 }
 
 fn changed(words: &[&str]) -> String {
@@ -143,7 +146,9 @@ impl Gate {
         }
         let note = |status, text, change| Some(Note { name, status, text, change });
         let done = if !allowed {
-            out.note = note(Status::Off, format!("{not}: look changes are not allowed."), None);
+            if !std::mem::replace(&mut self.told_off, true) {
+                out.note = note(Status::Off, OFF.into(), None);
+            }
             Err(json!({ "error": "off", "reason": "The user has not allowed look changes. Nothing was read or changed." }))
         } else {
             let before = looks.rev();
@@ -277,10 +282,13 @@ mod tests {
     fn a_call_that_cannot_be_done_says_why_and_changes_nothing() {
         for (call, line) in [
             (set(json!({ "corners": 21 })), "Look not changed: corners can be 0 to 20."),
-            (set(json!({ "corners": 3, "base": "blue" })), "Look not changed: base can be light, dark."),
-            (set(json!({ "colors": { "page": "red" } })), "Look not changed: page must be a colour like #1a2b3c."),
-            (Call::Use { id: "nope".into() }, "Look not changed. There is no look with that id."),
-            (save("Night"), "Look not saved. Night is the name of a look the app has itself."),
+            (set(json!({ "corners": 3, "base": "blue" })), "Look not changed: the look can be light or dark."),
+            (set(json!({ "colors": { "page": "red" } })), "Look not changed: that is not a colour the app can use."),
+            (set(json!({ "shadow": { "depth": 5 } })), "Look not changed: shadow can be 0 to 2."),
+            (set(json!({ "frame": 9 })), "Look not changed: frames can be 1 to 4."),
+            (set(json!({ "fonts": { "text": "x" } })), "Look not changed: the app does not have that font."),
+            (Call::Use { id: "nope".into() }, "Look not changed: there is no such look."),
+            (save("Night"), "Look not saved. Night is a ready-made look. Choose another name."),
         ] {
             let mut reply = Reply::new();
             let before = reply.look();
@@ -293,7 +301,7 @@ mod tests {
         let mut reply = Reply::new();
         let before = reply.look();
         let out = reply.run(set(json!({ "colors": { "text": "#ffffff", "surface": "#ffff00" } })));
-        assert!(refused(&out) && text(&out).starts_with("Look not changed: the text would be hard to read."), "{}", text(&out));
+        assert!(refused(&out) && text(&out).starts_with("Look not changed: the text on the page would be too hard to read."), "{}", text(&out));
         assert_eq!(reply.look(), before);
         // Switched off: no data, nothing changed.
         for call in [Call::Get, Call::List, set(json!({ "corners": 3 }))] {
@@ -305,6 +313,32 @@ mod tests {
             assert_eq!(out.note.unwrap().status, Status::Off);
             assert_eq!(reply.look(), before);
         }
+    }
+
+    #[test]
+    fn the_line_is_plain_and_the_agent_hears_the_exact_words() {
+        for (call, reason) in [
+            (set(json!({ "shadow": { "depth": 5 } })), "shadow.depth can be 0 to 2"),
+            (set(json!({ "colors": { "onBar": "red" } })), "onBar must be a colour like #1a2b3c"),
+            (Call::Use { id: "nope".into() }, "there is no look with that id"),
+        ] {
+            let out = Reply::new().run(call);
+            let Reaction::Answer { data, .. } = &out.reaction else { panic!("{:?}", out.reaction) };
+            assert_eq!(data["reason"], reason);
+            assert!(!text(&out).contains("shadow.depth") && !text(&out).contains("onBar") && !text(&out).contains(" id"), "{}", text(&out));
+        }
+        let out = Reply::new().run(set(json!({ "colors": { "button": "#ffffff" } })));
+        assert_eq!(text(&out), "Look not changed: the text on the buttons would be too hard to read.");
+        let Reaction::Answer { data, .. } = &out.reaction else { panic!("{:?}", out.reaction) };
+        assert_eq!((&data["pairs"][0]["on"], &data["pairs"][0]["ratio"]), (&json!("button"), &json!(1.0)));
+    }
+
+    #[test]
+    fn a_reply_says_once_that_look_changes_are_off() {
+        let mut reply = Reply::new();
+        let lines: Vec<_> = [Call::Get, Call::List].map(|call| reply.run_as(call, false)).into_iter().filter_map(|out| out.note).collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Look changes are not allowed. You can allow them in Settings, Chat.");
     }
 
     #[test]
