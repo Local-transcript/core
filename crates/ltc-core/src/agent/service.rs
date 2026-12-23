@@ -517,6 +517,10 @@ impl Core {
         chat.messages.extend([question, answer]);
         chat.updated_at = now;
 
+        // Noted before anything else happens: no entry, no message.
+        self.record_network(agent.destination(), &format!("Agent chat ({})", agent.name()), "the message you wrote in the chat")
+            .await
+            .map_err(|e| RpcError::failed(format!("The message was not sent: it could not be noted in the network log. {e}")))?;
         let stopped = || RpcError::failed("The message was not sent: it was stopped.");
         if slot.stop.load(Ordering::SeqCst) {
             return Err(stopped());
@@ -529,7 +533,6 @@ impl Core {
             r.chat = Some(chat.clone());
         }
         self.emit("agent.changed", json!({ "chatId": chat_id, "change": if new { "created" } else { "updated" } }));
-        self.log_network(agent.destination(), &format!("Agent chat ({})", agent.name()), "the message you wrote in the chat").await;
 
         let reply = Reply { core: self.clone(), agent, chat, chat_id: chat_id.clone(), message_id: reply_id.clone(), turn, slot };
         std::thread::Builder::new()
@@ -802,6 +805,50 @@ mod tests {
         assert_eq!(saved.messages[1].state, MessageState::Stopped);
         assert_eq!(saved.messages[1].text, "Hi 👋 there");
         assert!(call(&core, "agent.send", json!({ "text": "hello" })).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_is_sent_without_a_network_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (core, fake) = with_fake(root.path());
+        call(&core, "agent.connect", json!({})).await.unwrap();
+        let id = call(&core, "agent.send", json!({ "text": "hello" })).await.unwrap()["chatId"].clone();
+        let before = finished(&core, &id).await;
+        let chats = call(&core, "agent.chats", json!({})).await.unwrap();
+        let mut events = core.subscribe();
+        // The settings file (the log) cannot be replaced; the chats still can.
+        let mode = |m| std::fs::set_permissions(core.data_dir(), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let again = call(&core, "agent.send", json!({ "text": "again", "chatId": id })).await;
+        let new = call(&core, "agent.send", json!({ "text": "new" })).await;
+        mode(0o700);
+        for refused in [again, new] {
+            assert!(refused.unwrap_err().message.contains("network log"));
+        }
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(call(&core, "agent.chat", json!({ "chatId": id })).await.unwrap(), before);
+        assert_eq!(call(&core, "agent.chats", json!({})).await.unwrap(), chats);
+        assert!(events.try_recv().is_err(), "no event for a message that was not sent");
+        assert!(lock(&core.agent.state).running.is_none());
+    }
+
+    #[tokio::test]
+    async fn entries_made_at_the_same_moment_all_stay() {
+        let root = tempfile::tempdir().unwrap();
+        let core = open(root.path());
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..30 {
+            let core = core.clone();
+            tasks.spawn(async move { core.record_network("example.invalid", "why", "sent").await });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done.unwrap().unwrap();
+        }
+        let settings = crate::settings::load(core.data_dir(), &core.engine.config.secret_key);
+        let log: Vec<Value> = serde_json::from_str(settings["network-log"].as_str().unwrap()).unwrap();
+        assert_eq!(log.len(), 30);
     }
 
     #[test]

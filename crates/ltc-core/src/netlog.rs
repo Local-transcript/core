@@ -3,12 +3,31 @@
 //! `network-log` setting the UI shows under Storage & privacy → Network
 //! activity. Nothing here is ever sent anywhere.
 // Ported from local-transcript-ui src/platform/network-log.ts.
+use std::path::PathBuf;
+use std::sync::Mutex;
+
 use serde_json::{json, Value};
 
 use crate::core::Core;
+use crate::util::lock;
 
 const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 const MAX: usize = 300;
+
+/// Held from reading the log to saving it, so entries made together all stay.
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn save(dir: PathBuf, key: [u8; 32], entry: Value, now: i64) -> Result<(), String> {
+    let _guard = lock(&LOG_LOCK);
+    let map = crate::settings::load(&dir, &key);
+    let next = prepend(map.get("network-log").unwrap_or(&Value::Null), entry, now);
+    crate::settings::set(&dir, &key, "network-log", Value::String(next.to_string()))
+}
+
+fn entry_for(url_or_host: &str, why: &str, sent: &str) -> (Value, i64) {
+    let now = crate::recording::now_ms() as i64;
+    (json!({ "at": now, "host": host_of(url_or_host), "why": why, "sent": sent }), now)
+}
 
 pub fn host_of(url_or_host: &str) -> String {
     match url::Url::parse(url_or_host) {
@@ -39,16 +58,20 @@ pub fn prepend(stored: &Value, entry: Value, now: i64) -> Value {
 impl Core {
     /// Record a connection; best-effort. Stored as JSON text (what the UI's prefs expect).
     pub(crate) async fn log_network(&self, url_or_host: &str, why: &str, sent: &str) {
-        let now = crate::recording::now_ms() as i64;
-        let entry = json!({ "at": now, "host": host_of(url_or_host), "why": why, "sent": sent });
+        let (entry, now) = entry_for(url_or_host, why, sent);
         self.emit("network.request", entry.clone());
         let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
-        let _ = tokio::task::spawn_blocking(move || {
-            let map = crate::settings::load(&dir, &key);
-            let next = prepend(map.get("network-log").unwrap_or(&Value::Null), entry, now);
-            crate::settings::set(&dir, &key, "network-log", Value::String(next.to_string()))
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || save(dir, key, entry, now)).await;
+    }
+
+    /// Like [`Core::log_network`], for a connection that must not happen without
+    /// its entry: an error means nothing was recorded or announced.
+    pub(crate) async fn record_network(&self, url_or_host: &str, why: &str, sent: &str) -> Result<(), String> {
+        let (entry, now) = entry_for(url_or_host, why, sent);
+        let (dir, key, saved) = (self.ctx.user_dir.clone(), self.engine.config.secret_key, entry.clone());
+        tokio::task::spawn_blocking(move || save(dir, key, saved, now)).await.map_err(|e| e.to_string())??;
+        self.emit("network.request", entry);
+        Ok(())
     }
 }
 
