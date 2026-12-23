@@ -22,8 +22,16 @@ fn fake_agent() -> PathBuf {
     path
 }
 
-/// Processes the clean-ups of all tests ended: (test, process id).
-static KILLS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+/// The fake's file name for the running test, on Windows. Every test starts its
+/// own copy: Windows soon gives an ended process's id to a new process, and with
+/// one shared name a test took another test's fake for its own and ended it.
+#[cfg(windows)]
+fn image() -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    std::thread::current().name().hash(&mut hash);
+    format!("fa-{:016x}.exe", hash.finish()) // short: `tasklist` cuts long names
+}
 
 /// One core's folders; the core itself can be stopped and started again.
 struct Core {
@@ -54,7 +62,15 @@ impl Core {
         } else {
             dir.path().join("core.sock")
         };
-        Self { child: None, socket, dir, claude_bin: fake_agent(), env: Vec::new() }
+        #[cfg(not(windows))]
+        let claude_bin = fake_agent();
+        #[cfg(windows)]
+        let claude_bin = {
+            let own = dir.path().join(image());
+            std::fs::copy(fake_agent(), &own).unwrap();
+            own
+        };
+        Self { child: None, socket, dir, claude_bin, env: Vec::new() }
     }
 
     fn path(&self, sub: &str) -> PathBuf {
@@ -138,16 +154,11 @@ impl Core {
 impl Drop for Core {
     fn drop(&mut self) {
         self.kill();
-        if std::thread::panicking() {
-            let pids: Vec<_> = self.prompts().iter().map(|r| r["pid"].clone()).collect();
-            eprintln!("reply processes of this test: {pids:?}\nended by test clean-ups: {:?}", KILLS.lock().unwrap());
-        }
         // A failed test must not leave a sleeping fake behind.
         for run in self.runs() {
             for key in ["pid", "child"] {
                 if let Some(pid) = run[key].as_u64() {
                     if is_our_fake(pid) {
-                        KILLS.lock().unwrap().push((std::thread::current().name().unwrap_or("?").to_string(), pid));
                         kill_pid(pid);
                     }
                 }
@@ -177,7 +188,7 @@ fn alive(pid: u64) -> bool {
 #[cfg(windows)]
 fn alive(pid: u64) -> bool {
     let out = Command::new("tasklist").args(["/NH", "/FI", &format!("PID eq {pid}")]).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).contains("fake_agent")
+    String::from_utf8_lossy(&out.stdout).contains(&image())
 }
 
 #[cfg(unix)]
@@ -188,6 +199,22 @@ fn is_our_fake(pid: u64) -> bool {
 #[cfg(windows)]
 fn is_our_fake(pid: u64) -> bool {
     alive(pid)
+}
+
+/// A failed or finished test must never end another test's fake.
+#[cfg(windows)]
+#[test]
+fn only_this_tests_fake_counts_as_its_own() {
+    let core = Core::new();
+    let other = core.path("fa-another-test.exe");
+    std::fs::copy(fake_agent(), &other).unwrap();
+    for (bin, own) in [(&core.claude_bin, true), (&other, false)] {
+        let mut sleeper = Command::new(bin).arg("--fake-sleep").spawn().unwrap();
+        let seen = is_our_fake(sleeper.id().into());
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        assert_eq!(seen, own, "{bin:?}");
+    }
 }
 
 fn kill_pid(pid: u64) {
