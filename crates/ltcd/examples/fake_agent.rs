@@ -23,6 +23,21 @@
 //! - `search`: uses a web search in the middle of the reply (the core must end it)
 //! - `pause`: says nothing for a long time after starting (to stop it there)
 //!
+//! `act:<mode>` calls this app's look actions (the app must send `can: ["look"]`,
+//! and the user must have allowed look changes, else every call answers "off"):
+//! - `act:good`: reads the look, then rounder corners and a blue accent
+//! - `act:dark`: the ready-made look Night
+//! - `act:two`: two changes (Undo moves to the newest)
+//! - `act:save`: saves the look as "Company" (refused as taken the next time)
+//! - `act:bad-value`, `act:unreadable`, `act:taken`: one refusal each
+//! - `act:three-refusals`: the third one ends the reply
+//! - `act:limit-changes` (6th change), `act:limit-saves` (2nd save),
+//!   `act:limit-actions` (11th action): one over, which ends the reply
+//! - `act:unknown-tool`, `act:unknown-field`, `act:wrong-type`: ends the reply
+//! - `act:after-end`: asks for a change after it reported the end (nothing runs)
+//! - `act:fail-after`: a change, then the reply fails (the line and Undo stay)
+//! - `act:company`: a company rule keeps the actions from it
+//!
 //! The message itself is never repeated in the reply or written anywhere.
 //!
 //! The core passes only a short list of variables on, so the switches are files
@@ -167,6 +182,9 @@ fn reply(args: &[String], old: bool) -> i32 {
     if says("tools") {
         tools.push("Bash");
     }
+    if says("act:company") {
+        tools.clear();
+    }
     let servers = if actions { json!([{ "name": "lt", "status": "connected" }]) } else { json!([]) };
     emit(&json!({ "type": "system", "subtype": "init", "tools": tools, "mcp_servers": servers, "session_id": session }));
     if says("pause") {
@@ -177,6 +195,9 @@ fn reply(args: &[String], old: bool) -> i32 {
         sleep(Duration::from_secs(5));
     }
     delta(&session, 0, json!({ "type": "thinking_delta", "thinking": "FAKE-THINKING" }));
+    if let Some(mode) = message.split_whitespace().find_map(|word| word.strip_prefix("act:")) {
+        return act(&session, mode, !tools.is_empty());
+    }
 
     let mut full = String::new();
     let mut say = |piece: &str| {
@@ -216,6 +237,72 @@ fn reply(args: &[String], old: bool) -> i32 {
     }
     emit(&json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "text", "text": full }] }, "session_id": session }));
     emit(&json!({ "type": "result", "subtype": "success", "is_error": false, "result": full, "session_id": session }));
+    0
+}
+
+/// An `act:` reply: the calls of `mode`, one after the other.
+fn act(session: &str, mode: &str, offered: bool) -> i32 {
+    let mut full = String::new();
+    let mut say = |piece: &str| {
+        text(session, piece);
+        full.push_str(piece);
+    };
+    let done = |full: &str| {
+        emit(&json!({ "type": "result", "subtype": "success", "is_error": false, "result": full, "session_id": session }));
+    };
+    if !offered {
+        say("I can only answer in text here.");
+        done(&full);
+        return 0;
+    }
+    let set = |changes: Value| ("look_set", json!({ "changes": changes }));
+    let corners = |n: u32| set(json!({ "corners": n }));
+    let save = |name: &str| ("look_save", json!({ "name": name }));
+    let get = || ("look_get", json!({}));
+    let fresh = new_session_id();
+    let calls = match mode {
+        "good" => vec![get(), set(json!({ "corners": 14, "colors": { "accent": "#9fd3ff" } }))],
+        "dark" => vec![("look_list", json!({})), ("look_use", json!({ "id": "night" }))],
+        "two" => vec![corners(6), set(json!({ "frame": 3 }))],
+        "save" => vec![save("Company")],
+        "bad-value" => vec![corners(99)],
+        "unreadable" => vec![set(json!({ "colors": { "surface": "#ffff00", "text": "#ffffff" } }))],
+        "taken" => vec![save("Night")],
+        "three-refusals" => vec![corners(97), corners(98), corners(99), corners(5)],
+        "limit-changes" => (1..=6).map(corners).collect(),
+        "limit-saves" => vec![save(&format!("Fake {}", &fresh[24..])), save(&format!("Fake {} b", &fresh[24..]))],
+        "limit-actions" => (0..11).map(|_| get()).collect(),
+        "unknown-tool" => vec![("run_command", json!({ "command": "true" })), corners(5)],
+        "unknown-field" => vec![set(json!({ "cursor": 1 })), corners(5)],
+        "wrong-type" => vec![set(json!({ "corners": "8" })), corners(5)],
+        "after-end" => vec![corners(11)],
+        "fail-after" => vec![corners(8)],
+        _ => Vec::new(),
+    };
+    if mode == "after-end" {
+        say("Done.");
+        done("Done.");
+    }
+    for (n, (name, arguments)) in calls.into_iter().enumerate() {
+        emit(&json!({ "type": "control_request", "request_id": format!("r{n}"), "request": {
+            "subtype": "mcp_message", "server_name": "lt",
+            "message": { "jsonrpc": "2.0", "id": n, "method": "tools/call", "params": { "name": name, "arguments": arguments } },
+        } }));
+        // No answer: the core ended the reply, or is about to.
+        let mut answer = String::new();
+        if std::io::stdin().lock().read_line(&mut answer).unwrap_or(0) == 0 {
+            sleep(Duration::from_secs(5));
+            return 1;
+        }
+        let answer: Value = serde_json::from_str(&answer).unwrap_or_default();
+        let refused = answer["response"]["response"]["mcp_response"]["result"]["isError"] == true;
+        say(if refused { "That did not work. " } else { "Done. " });
+    }
+    if mode == "fail-after" {
+        emit(&json!({ "type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": session }));
+    } else if mode != "after-end" {
+        done(&full);
+    }
     0
 }
 
