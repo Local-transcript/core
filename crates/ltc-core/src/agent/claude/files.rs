@@ -1,8 +1,10 @@
 //! Claude Code's own files that can change a reply past every command line
 //! option: an `env` block in them is applied to the running program (it can add
-//! web search or send the messages to another server). The core refuses to chat
-//! while one is there. Only the `env` key is looked at, and nothing from inside
-//! it is ever kept, shown or logged.
+//! web search or send the messages to another server), and company rules can
+//! name a helper program (`policyHelper`, `policyHelpers`) that supplies one.
+//! The core refuses to chat while either is there. Only those keys are looked
+//! at, nothing from inside them is ever kept, shown or logged, and the helper is
+//! never run or read.
 //!
 //! The places were taken from the code of Claude Code 2.1.337.
 
@@ -42,8 +44,13 @@ pub(super) struct Blocked {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Found {
     Env,
+    /// Company rules only: the key that names a helper program.
+    Helper(&'static str),
     Unreadable,
 }
+
+/// The keys that name a company's helper program.
+const HELPERS: [&str; 2] = ["policyHelper", "policyHelpers"];
 
 /// Look at every file, now. `env` is what the program will get, so the folders
 /// are the ones it will use; `company` is [`COMPANY_DIR`] outside tests.
@@ -51,8 +58,9 @@ pub(super) fn check(env: &BTreeMap<OsString, OsString>, company: &Path) -> Optio
     let Some((home, config)) = folders(env) else {
         return Some(Blocked {
             problem: SETTINGS,
-            help: "Chat is off: HOME or CLAUDE_CONFIG_DIR is not a full path, so Claude Code's files \
-                   cannot be checked for an `env` block. Correct it, then restart the core."
+            help: "Chat is off because Claude Code's settings cannot be checked. HOME or CLAUDE_CONFIG_DIR \
+                   is not a full path, so an `env` block (a list of settings) cannot be ruled out. Correct it, \
+                   then restart the core."
                 .into(),
         });
     };
@@ -90,15 +98,18 @@ fn personal(home: &Path, config: Option<&Path>) -> Option<Blocked> {
     files.extend(config.map(|c| c.join(".claude.json")));
     files.extend(config_dirs(home, config).iter().map(|d| d.join(".config.json")));
     files.into_iter().find_map(|path| {
-        let help = match look(&path, false)? {
-            Found::Env => format!(
-                "Chat is off: {} has an `env` block, which Claude Code would apply to your messages. \
-                 Empty or remove `env` in that file, then try again.",
+        let help = match look(&path, false, false)? {
+            Found::Unreadable => format!(
+                "Chat is off because a Claude Code settings file on this computer cannot be checked. \
+                 {} could not be read or understood, so it may hold an `env` block (a list of settings). \
+                 Repair that file, then try again.",
                 path.display()
             ),
-            Found::Unreadable => format!(
-                "Chat is off: {} could not be read or understood, so it cannot be checked for an \
-                 `env` block. Repair that file, then try again.",
+            // A helper is only looked for in company rules.
+            Found::Env | Found::Helper(_) => format!(
+                "Chat is off because a Claude Code settings file on this computer could change where your \
+                 messages go or what Claude can do. {} has an `env` block (a list of settings). Empty or \
+                 remove `env` in that file, then try again.",
                 path.display()
             ),
         };
@@ -112,13 +123,20 @@ fn company_rules(home: &Path, config: Option<&Path>, company: &Path) -> Option<B
     let blocked = |path: &Path, found: Found| {
         let help = match found {
             Found::Env => format!(
-                "Chat is off: your company's Claude Code rules ({}) have an `env` block, which Claude \
-                 Code would apply to your messages. Ask whoever manages those rules.",
+                "Chat is off because your company's rules for Claude Code could change where your messages \
+                 go or what Claude can do. The rules in {} have an `env` block (a list of settings). Ask \
+                 whoever manages those rules.",
+                path.display()
+            ),
+            Found::Helper(key) => format!(
+                "Chat is off because your company's rules let another program decide how Claude Code \
+                 behaves. The rules in {} name a helper program (`{key}`). Ask whoever manages those rules.",
                 path.display()
             ),
             Found::Unreadable => format!(
-                "Chat is off: the company rules in {} could not be read or understood, so they cannot \
-                 be checked for an `env` block. Ask whoever manages those rules.",
+                "Chat is off because your company's rules for Claude Code cannot be checked. {} could not \
+                 be read or understood, so it may hold an `env` block (a list of settings). Ask whoever \
+                 manages those rules.",
                 path.display()
             ),
         };
@@ -135,7 +153,7 @@ fn company_rules(home: &Path, config: Option<&Path>, company: &Path) -> Option<B
         files.push((dir.join("remote-settings.json"), false));
         files.push((dir.join("state").join("hybrid-settings.json"), true));
     }
-    files.into_iter().find_map(|(path, nested)| look(&path, nested).map(|found| blocked(&path, found)))
+    files.into_iter().find_map(|(path, nested)| look(&path, nested, true).map(|found| blocked(&path, found)))
 }
 
 /// The files Claude Code reads from the drop-in folder: `*.json`, not hidden.
@@ -163,8 +181,9 @@ fn missing(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-/// `None` = no file, or no or an empty `env`.
-fn look(path: &Path, nested: bool) -> Option<Found> {
+/// `None` = no file, or nothing in it that matters: no or an empty `env` and,
+/// in company rules, no or an empty helper.
+fn look(path: &Path, nested: bool, company: bool) -> Option<Found> {
     match std::fs::metadata(path) {
         Err(e) if missing(&e) => return None,
         Err(_) => return Some(Found::Unreadable),
@@ -179,32 +198,55 @@ fn look(path: &Path, nested: bool) -> Option<Found> {
     }
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     // The parser's error is dropped: it can quote the file.
-    let envs = if nested { stored(bytes) } else { serde_json::from_slice::<Rules>(bytes).ok().map(|r| [r.env, None]) };
-    let Some(envs) = envs else { return Some(Found::Unreadable) };
-    envs.into_iter().flatten().find_map(|env| match env {
-        Value::Null => None,
+    let rules = if nested { stored(bytes) } else { serde_json::from_slice::<Rules>(bytes).ok().map(|r| vec![r]) };
+    let Some(rules) = rules else { return Some(Found::Unreadable) };
+    if company {
+        for (i, key) in HELPERS.into_iter().enumerate() {
+            if rules.iter().any(|r| r.helpers[i].as_ref().is_some_and(|v| !empty(v))) {
+                return Some(Found::Helper(key));
+            }
+        }
+    }
+    rules.into_iter().filter_map(|r| r.env).find_map(|env| match env {
+        v if v.is_null() => None,
         Value::Object(map) if map.is_empty() => None,
         Value::Object(_) => Some(Found::Env),
         _ => Some(Found::Unreadable),
     })
 }
 
-/// A stored copy that wraps the rules: its own `env` and `settings.env`.
-fn stored(bytes: &[u8]) -> Option<[Option<Value>; 2]> {
+fn empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Object(map) => map.is_empty(),
+        Value::Array(list) => list.is_empty(),
+        Value::String(text) => text.is_empty(),
+        _ => false,
+    }
+}
+
+/// A stored copy that wraps the rules: its own keys and those in `settings`.
+fn stored(bytes: &[u8]) -> Option<Vec<Rules>> {
     let Value::Object(mut file) = serde_json::from_slice(bytes).ok()? else { return None };
     let inner = match file.remove("settings") {
         None | Some(Value::Null) => None,
-        Some(Value::Object(mut rules)) => rules.remove("env"),
+        Some(Value::Object(rules)) => Some(rules),
         Some(_) => return None,
     };
-    Some([file.remove("env"), inner])
+    let rules = |mut map: serde_json::Map<String, Value>| Rules {
+        env: map.remove("env"),
+        helpers: HELPERS.map(|key| map.remove(key)),
+    };
+    Some(std::iter::once(file).chain(inner).map(rules).collect())
 }
 
-/// The `env` key of a file whose top level is an object. Everything else is
-/// skipped unread, so odd text elsewhere (a cut emoji in a saved prompt) does
-/// not make the file "not understood".
+/// The keys that matter in a file whose top level is an object. Everything else
+/// is skipped unread, so odd text elsewhere (a cut emoji in a saved prompt)
+/// does not make the file "not understood".
 struct Rules {
     env: Option<Value>,
+    /// In the order of [`HELPERS`].
+    helpers: [Option<Value>; 2],
 }
 
 impl<'de> Deserialize<'de> for Rules {
@@ -216,11 +258,14 @@ impl<'de> Deserialize<'de> for Rules {
                 f.write_str("an object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Rules, A::Error> {
-                let mut rules = Rules { env: None };
+                let mut rules = Rules { env: None, helpers: [None, None] };
                 while let Some(key) = map.next_key::<String>()? {
                     // A repeated key: the last one counts, as for Claude Code.
                     if key == "env" {
                         rules.env = Some(map.next_value()?);
+                    } else if let Some(i) = HELPERS.iter().position(|h| *h == key) {
+                        // Only whether it is empty is ever looked at.
+                        rules.helpers[i] = Some(map.next_value()?);
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -310,6 +355,46 @@ mod tests {
             place.remove(file);
             assert_eq!(place.check(config), None, "{file}");
         }
+    }
+
+    #[test]
+    fn a_company_helper_is_refused_without_reading_or_running_it() {
+        let files = [
+            ("company/managed-settings.json", false),
+            ("company/managed-settings.d/10-x.json", false),
+            ("home/.claude/remote-settings.json", false),
+            ("config/remote-settings.json", true),
+            ("home/.claude/state/hybrid-settings.json", false),
+            ("config/state/hybrid-settings.json", true),
+        ];
+        for (file, config) in files {
+            for key in HELPERS {
+                let place = Place::new();
+                // A helper that does not exist: nothing may try to open it. The
+                // second form holds a block of its own inside (review 3).
+                for value in [format!(r#"{{"path":"/nowhere/{LEAK}"}}"#), format!(r#"{{"default":{}}}"#, block())] {
+                    let rules = format!(r#"{{"{key}":{value}}}"#);
+                    place.write(file, &rules);
+                    let got = place.check(config).unwrap_or_else(|| panic!("{file} {key} was not refused"));
+                    assert_eq!(got.problem, COMPANY);
+                    let name = place.path(file).display().to_string();
+                    assert!(got.help.contains(&name) && got.help.contains(&format!("(`{key}`)")), "{}", got.help);
+                    assert!(!got.help.contains(LEAK), "{}", got.help);
+                    if file.ends_with("hybrid-settings.json") {
+                        place.write(file, &format!(r#"{{"settings":{rules}}}"#));
+                        assert_eq!(place.check(config).unwrap().problem, COMPANY, "{file} {key} under settings");
+                    }
+                }
+                for empty in ["null", "{}", "[]", r#""""#] {
+                    place.write(file, &format!(r#"{{"{key}":{empty}}}"#));
+                    assert_eq!(place.check(config), None, "{file} {key} {empty}");
+                }
+            }
+        }
+        // Not a company file: Claude Code takes no helper from it.
+        let place = Place::new();
+        place.write("home/.claude.json", r#"{"policyHelpers":{"a":1}}"#);
+        assert_eq!(place.check(false), None);
     }
 
     #[test]
