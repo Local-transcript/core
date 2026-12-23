@@ -121,7 +121,6 @@ impl Agent for ClaudeCode {
     }
 }
 
-const COMPANY_SERVERS: &str = "Look changes are not available on this computer: your company sets which tool servers Claude Code may use. The reply is text only.";
 const COMPANY_DENIES: &str = "Look changes are not available in this reply: Claude Code did not offer this app's look actions. A rule of your company for Claude Code may block them.";
 
 /// What a reply process will see: its variables, and the company rules folder.
@@ -388,6 +387,8 @@ enum Failure {
     NotText,
     /// With actions offered: a tool or field that is not one of our actions.
     NotAllowed,
+    /// It did not start, and a company file sets its tool servers.
+    CompanyServers,
     Other,
 }
 
@@ -412,6 +413,9 @@ impl Failure {
             ),
             Failure::NotText => format!(
                 "Claude Code (version {version}) used something other than text, such as a web search, so the reply was stopped."
+            ),
+            Failure::CompanyServers => format!(
+                "Claude Code (version {version}) could not start the reply. Your company sets which tool servers Claude Code may use (managed-mcp.json), and chat in this app does not work with that. Ask whoever manages those rules."
             ),
             Failure::Other => format!("Claude Code (version {version}) could not finish the reply."),
         }
@@ -614,12 +618,8 @@ fn run_at(
         return End::Failed(Failure::SessionGone.sentence(""));
     }
 
-    // A company file with its own tool servers takes over: Claude Code then
-    // ends without sending anything if it is also given ours.
-    let taken = turn.look.is_some() && setup.company.join("managed-mcp.json").try_exists().unwrap_or(true);
-    let instructions = turn.look.as_ref().filter(|_| !taken);
-    let look = instructions.is_some();
-    let mut args = run_args(instructions.unwrap_or(&turn.system_prompt), turn.session.as_deref());
+    let look = turn.look.is_some();
+    let mut args = run_args(turn.look.as_ref().unwrap_or(&turn.system_prompt), turn.session.as_deref());
     if look {
         args.extend(actions::args());
     }
@@ -678,9 +678,6 @@ fn run_at(
         });
     }
 
-    if taken {
-        let _ = act(Call::Unavailable { why: COMPANY_SERVERS });
-    }
     let mut stream = Stream { actions: look, ..Stream::default() };
     // Set when the core ends the reply over an action.
     let mut ended: Option<String> = None;
@@ -765,6 +762,12 @@ fn run_at(
     let failure = match (failure, stderr) {
         (Failure::Other, Some(stderr)) => classify(&stderr.text()),
         _ => failure,
+    };
+    // A company file with its own tool servers: Claude Code then does not
+    // start with the options that keep everyone else's out.
+    let failure = match failure {
+        Failure::Other if !stream.accepted && setup.company.join("managed-mcp.json").exists() => Failure::CompanyServers,
+        other => other,
     };
     let version = stream.version.or_else(|| version_of(bin, &env)).unwrap_or_else(|| "unknown".into());
     End::Failed(failure.sentence(&version))
@@ -1526,27 +1529,16 @@ mod tests {
             }
         }
 
-        /// A company tool-server file: text only, with the reason noted.
+        /// A company tool-server file: a program that then does not start says why.
         #[test]
-        fn a_company_tool_server_file_leaves_the_reply_text_only() {
-            let fake = Fake::new(&format!(
-                "cat > \"$D/stdin\"\nprintf '%s|' \"$@\" > \"$D/args\"\n{}\n{}",
-                echo(INIT),
-                echo(RESULT)
-            ));
+        fn a_company_tool_server_file_is_named_when_the_program_does_not_start() {
+            let fake = Fake::new("cat > /dev/null\nexit 1");
             let setup = fake.setup();
             std::fs::create_dir_all(&setup.company).unwrap();
+            let run = || run_at(&fake.bin, &setup, fake.turn(), &AtomicBool::new(false), &mut |_| {}, &mut |_| Reaction::NotOurs);
+            assert_eq!(run(), End::Failed(Failure::Other.sentence("unknown")));
             std::fs::write(setup.company.join("managed-mcp.json"), "{}").unwrap();
-            let turn = Turn { look: Some("with looks".into()), ..fake.turn() };
-            let mut seen = Vec::new();
-            let got = run_at(&fake.bin, &setup, turn, &AtomicBool::new(false), &mut |_| {}, &mut |call| {
-                seen.push(call);
-                Reaction::Answer { data: Value::Null, refused: true }
-            });
-            assert_eq!((got, seen), (End::Done, vec![Call::Unavailable { why: COMPANY_SERVERS }]));
-            assert_eq!(fake.read("stdin"), "secret words");
-            let args = fake.read("args");
-            assert!(args.contains("--system-prompt|line one") && !args.contains("--mcp-config"), "{args}");
+            assert_eq!(run(), End::Failed(Failure::CompanyServers.sentence("unknown")));
         }
 
         #[test]
