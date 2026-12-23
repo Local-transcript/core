@@ -88,13 +88,31 @@ chat and a built-in instruction text; it has no tools and cannot read your
 meetings. Claude Code adds basic details to each request, such as the chat
 folder's full path (it normally contains your computer user name), the system
 version, the date, a device id and a note identifying your account. If a company
-manages Claude Code, its rules still apply and it can see messages. Signing in
+manages Claude Code, its rules still apply and it can see messages. A proxy that
+your traffic goes through (for example a company one) can also read them. Signing in
 with an API key, another server or a cloud provider is not supported: Claude Code
 only gets a short list of environment variables (home, path, temporary files,
 language, proxy, certificates, the Windows system ones and `CLAUDE_CONFIG_DIR`).
 Each message is noted in the network log (time and destination, not the text); if
 it cannot be noted, it is not sent. Chats are stored on this computer;
 `ltc agent delete` removes one, and Claude Code's own copy of it where possible.
+
+**When chat is refused.** Claude Code applies an `env` block (a list of settings
+it reads as environment variables) from some of its own files to every run, past
+all the restrictions above: it could add web search or send your messages to
+another server. While such a block is there and not empty, `agent connect` and
+sending are refused, and the message names the file. The same happens when one
+of the files cannot be read or understood. The files are `~/.claude.json`,
+`.claude/.config.json` and their `CLAUDE_CONFIG_DIR` versions (yours to edit),
+and the company rules: `managed-settings.json` and `managed-settings.d/*.json`
+in `/etc/claude-code` (macOS `/Library/Application Support/ClaudeCode`, Windows
+`C:\Program Files\ClaudeCode`), and the stored copies `remote-settings.json` and
+`state/hybrid-settings.json` in Claude Code's folder (for whoever manages those
+rules). Only the `env` part is checked, and nothing in it is shown or logged.
+There is no way to continue anyway. Company rules that a server sends while
+Claude Code is starting, or that sit in the Windows registry or a macOS
+management profile, cannot be checked. A reply that uses anything besides text
+is stopped and marked as failed.
 
 ## Layout
 
