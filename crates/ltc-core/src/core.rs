@@ -354,6 +354,7 @@ impl Core {
             m if m.starts_with("export.") || m.starts_with("mirror.") => self.export_methods(m, params).await,
             m if m.starts_with("gitlab.") => ok(self.gitlab(m, params).await?),
             m if m.starts_with("agent.") => ok(self.agent_methods(m, params).await?),
+            m if m.starts_with("look.") => Err(RpcError::new(ltc_protocol::codes::METHOD_NOT_FOUND, format!("{m} is not implemented yet"))),
             "live.status" | "live.stop" => ok(self.live_methods(method, params).await?),
             "calendar.config" | "calendar.draft" | "calendar.createEvent" | "calendar.list" => ok(self.calendar_events(method, params).await?),
             m if m.starts_with("retention.") => ok(self.retention_methods(m, params).await?),
@@ -528,7 +529,7 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe", "migrate.scan", "migrate.importFiles",
         ];
         for m in ltc_protocol::METHODS {
-            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab.", "calendar.", "live.", "power.", "storage.", "agent."].iter().any(|p| m.name.starts_with(p));
+            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab.", "calendar.", "live.", "power.", "storage.", "agent.", "look."].iter().any(|p| m.name.starts_with(p));
             assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }

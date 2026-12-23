@@ -29,6 +29,7 @@ mod db;
 mod diarize;
 mod jobs;
 mod live;
+mod look;
 mod models;
 pub mod proc;
 pub mod recorder;
