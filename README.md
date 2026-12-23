@@ -108,11 +108,28 @@ and the company rules: `managed-settings.json` and `managed-settings.d/*.json`
 in `/etc/claude-code` (macOS `/Library/Application Support/ClaudeCode`, Windows
 `C:\Program Files\ClaudeCode`), and the stored copies `remote-settings.json` and
 `state/hybrid-settings.json` in Claude Code's folder (for whoever manages those
-rules). Only the `env` part is checked, and nothing in it is shown or logged.
-There is no way to continue anyway. Company rules that a server sends while
-Claude Code is starting, or that sit in the Windows registry or a macOS
-management profile, cannot be checked. A reply that uses anything besides text
-is stopped and marked as failed.
+rules). Company rules are also refused when they name a helper program
+(`policyHelper` or `policyHelpers`), which could supply such a block; the core
+never runs or reads it. Only these keys are checked, and nothing inside them is
+shown or logged. There is no way to continue anyway. Company rules that a server
+sends while Claude Code is starting, or that sit in the Windows registry or a
+macOS management profile, cannot be checked, and neither can a block written in
+the moment between the check and the start. A reply that uses anything besides
+text is stopped and marked as failed.
+
+**More than one Claude account (Omarchy).** When `claude` is Omarchy's launcher,
+the core asks Omarchy's switcher (`omarchy-agent-account-home claude`) which
+account is active, checks that account's folder and starts Claude Code with
+exactly that one. From Omarchy's account list it uses only the name of the
+active account. If the switcher gives no usable answer, chat is refused. A
+`CLAUDE_CONFIG_DIR` that you set yourself wins over the switcher. The core finds
+the launcher as `claude` on its own `PATH` (or through `CLAUDE_BIN`); a core
+that finds the real program first uses the main folder.
+
+A chat belongs to the account it was started with. Sending in it while another
+account is active is refused; switch back, or start a new chat. Deleting it
+removes Claude Code's copy from that account's folder. Chats made before this
+was added count as the main folder's (or your `CLAUDE_CONFIG_DIR`'s).
 
 ## Layout
 
