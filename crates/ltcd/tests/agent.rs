@@ -341,9 +341,12 @@ async fn only_the_listed_variables_reach_the_agent() {
     ];
     const KEPT: [&str; 4] = ["HOME", "PATH", "HTTPS_PROXY", "CLAUDE_CONFIG_DIR"];
     let mut core = Core::new();
-    for name in DROPPED.iter().filter(|n| **n != "LTC_DATA_DIR").chain(&KEPT[2..]) {
+    for name in DROPPED.iter().filter(|n| **n != "LTC_DATA_DIR").chain(&KEPT[2..3]) {
         core.env.push((name.to_string(), "1".into()));
     }
+    // A folder of Claude Code's own: it must be a full path.
+    let config = core.path("config").display().to_string();
+    core.env.push(("CLAUDE_CONFIG_DIR".into(), config));
     let client = core.start().await;
     call(&client, "agent.connect", json!({})).await;
     let (chat, reply) = send(&client, None, "hello").await;
@@ -744,4 +747,188 @@ async fn crash_garbage_and_tools_fail_the_reply_and_keep_the_chat() {
     assert_eq!(call(&client, "agent.chats", json!({})).await.as_array().unwrap().len(), 1);
     core.shutdown(&client).await;
     assert!(!core.stderr().contains(SECRET), "{}", core.stderr());
+}
+
+// ------------------------------------------------- an `env` block in Claude Code's files
+
+/// Stands for names and values inside a block: nothing may ever repeat it.
+const INSIDE: &str = "heron-basalt-5150";
+
+/// A core whose `CLAUDE_CONFIG_DIR` is its own `config` folder, or unset.
+fn core_with(config_dir: bool) -> Core {
+    let mut core = Core::new();
+    if config_dir {
+        let dir = core.path("config").display().to_string();
+        core.env.push(("CLAUDE_CONFIG_DIR".into(), dir));
+    } else {
+        // Not the one of whoever runs the tests.
+        core.env.push(("CLAUDE_CONFIG_DIR".into(), String::new()));
+    }
+    core
+}
+
+fn write(core: &Core, relative: &str, text: &str) {
+    let path = core.path(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn block() -> String {
+    format!(r#"{{"other":true,"env":{{"{INSIDE}":"{INSIDE}"}}}}"#)
+}
+
+fn assert_nothing_inside_below(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_nothing_inside_below(&path);
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            assert!(!String::from_utf8_lossy(&bytes).contains(INSIDE), "{path:?}");
+        }
+    }
+}
+
+/// The refusal as `agent.status` words it, checked.
+async fn blocked_help(client: &Client, core: &Core, file: &str, problem: &str, connected: Value) -> String {
+    let status = call(client, "agent.status", json!({})).await;
+    assert!(!status.to_string().contains(INSIDE), "{status}");
+    assert_eq!(status["connected"], connected, "{status}");
+    let agent = claude(&status);
+    assert_eq!((&agent["found"], &agent["usable"], &agent["problem"]), (&json!(true), &json!(false), &json!(problem)), "{agent}");
+    assert!(agent["version"].as_str().is_some_and(|v| v.contains("2.1.337")), "{agent}");
+    let help = agent["help"].as_str().unwrap().to_string();
+    let name = Path::new(file).file_name().unwrap().to_str().unwrap();
+    assert!(help.contains(name), "{help}");
+    assert!(help.contains("`env`"), "{help}");
+    assert!(help.contains(&core.dir.path().display().to_string()), "{help}");
+    help
+}
+
+/// Refused at connect; then, added after connecting, refused at send with
+/// nothing started, noted or changed. Everything else keeps working.
+async fn a_block_in(file: &str, config_dir: bool, problem: &str) {
+    let mut core = core_with(config_dir);
+    write(&core, file, &block());
+    let client = core.start().await;
+    let watcher = Client::connect(&core.socket).await.unwrap();
+    let mut events = watcher.subscribe(&["agent.", "network.request"]).await.unwrap();
+
+    let help = blocked_help(&client, &core, file, problem, Value::Null).await;
+    assert_eq!(refused(&client, "agent.connect", json!({})).await, help);
+    refused(&client, "agent.send", json!({ "text": "hello" })).await;
+    assert_eq!(call(&client, "agent.status", json!({})).await["connected"], Value::Null);
+    assert!(core.prompts().is_empty());
+    assert!(network_log(&client).await.is_empty());
+    assert_eq!(call(&client, "agent.chats", json!({})).await, json!([]));
+
+    std::fs::remove_file(core.path(file)).unwrap();
+    call(&client, "agent.connect", json!({})).await;
+    let (chat, reply) = send(&client, None, "hello").await;
+    assert_eq!(finished(&client, &chat, &reply).await["state"], "done");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let log = network_log(&client).await;
+    let chats = call(&client, "agent.chats", json!({})).await;
+    let shown = call(&client, "agent.chat", json!({ "chatId": chat })).await;
+
+    write(&core, file, &block());
+    // Without asking for the status first: `send` looks by itself.
+    let why = refused(&client, "agent.send", json!({ "text": "hello", "chatId": chat })).await;
+    assert_eq!(why, blocked_help(&client, &core, file, problem, json!("claude-code")).await);
+    assert_eq!(refused(&client, "agent.send", json!({ "text": "hello" })).await, why);
+    assert_eq!(refused(&client, "agent.connect", json!({})).await, why);
+    assert_eq!(core.prompts().len(), 1, "no reply process");
+    assert_eq!(network_log(&client).await, log, "no network entry");
+    assert_eq!(call(&client, "agent.chats", json!({})).await, chats, "no new or changed chat");
+    assert_eq!(call(&client, "agent.chat", json!({ "chatId": chat })).await, shown);
+
+    assert_eq!(call(&client, "agent.delete", json!({ "chatId": chat })).await["agentCopyDeleted"], true);
+    assert_eq!(call(&client, "agent.disconnect", json!({})).await["connected"], Value::Null);
+    assert_eq!(call(&client, "agent.chats", json!({})).await, json!([]));
+
+    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+        assert!(!event.to_string().contains(INSIDE), "{event}");
+    }
+    core.shutdown(&client).await;
+    assert!(!core.stderr().contains(INSIDE), "{}", core.stderr());
+    assert_nothing_inside_below(&core.path("data"));
+}
+
+#[tokio::test]
+async fn an_env_block_in_the_home_state_file_is_refused() {
+    a_block_in("home/.claude.json", false, "blocked-settings").await;
+}
+
+#[tokio::test]
+async fn an_env_block_in_the_config_dir_state_file_is_refused() {
+    a_block_in("config/.claude.json", true, "blocked-settings").await;
+}
+
+#[tokio::test]
+async fn an_env_block_in_the_older_state_file_is_refused() {
+    a_block_in("home/.claude/.config.json", false, "blocked-settings").await;
+}
+
+#[tokio::test]
+async fn an_env_block_in_the_older_state_file_in_the_config_dir_is_refused() {
+    a_block_in("config/.config.json", true, "blocked-settings").await;
+}
+
+#[tokio::test]
+async fn an_env_block_in_the_stored_company_rules_is_refused() {
+    a_block_in("home/.claude/remote-settings.json", false, "blocked-company").await;
+}
+
+#[tokio::test]
+async fn an_env_block_in_the_stored_company_rules_in_the_config_dir_is_refused() {
+    a_block_in("config/remote-settings.json", true, "blocked-company").await;
+}
+
+#[tokio::test]
+async fn an_env_block_in_the_stored_sign_in_rules_is_refused() {
+    a_block_in("home/.claude/state/hybrid-settings.json", false, "blocked-company").await;
+}
+
+#[tokio::test]
+async fn an_empty_env_block_changes_nothing() {
+    let mut core = core_with(true);
+    for file in ["home/.claude.json", "home/.claude/.config.json", "config/.claude.json", "config/remote-settings.json"] {
+        write(&core, file, r#"{"env":{},"other":{"env":{"A":"1"}}}"#);
+    }
+    let client = core.start().await;
+    let status = call(&client, "agent.connect", json!({})).await;
+    assert_eq!(claude(&status)["problem"], Value::Null, "{status}");
+    let (chat, reply) = send(&client, None, "hello").await;
+    assert_eq!(finished(&client, &chat, &reply).await["state"], "done");
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_understood_is_refused() {
+    let mut core = core_with(false);
+    let client = core.start().await;
+    call(&client, "agent.connect", json!({})).await;
+    for (file, problem) in [("home/.claude.json", "blocked-settings"), ("home/.claude/remote-settings.json", "blocked-company")] {
+        write(&core, file, &format!("{{ {INSIDE}"));
+        let why = refused(&client, "agent.send", json!({ "text": "hello" })).await;
+        assert!(why.contains("could not be read or understood") && !why.contains(INSIDE), "{why}");
+        let status = call(&client, "agent.status", json!({})).await;
+        assert_eq!(claude(&status)["problem"], problem, "{status}");
+        assert_eq!(claude(&status)["help"], why.as_str());
+        std::fs::remove_file(core.path(file)).unwrap();
+    }
+    assert!(core.prompts().is_empty());
+    assert!(network_log(&client).await.is_empty());
+    assert_eq!(call(&client, "agent.chats", json!({})).await, json!([]));
+}
+
+#[tokio::test]
+async fn a_reply_that_uses_a_search_fails_at_once() {
+    let (core, client) = connected().await;
+    let (chat, reply) = send(&client, None, "search").await;
+    let started = Instant::now();
+    let m = finished(&client, &chat, &reply).await;
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(m["state"], "failed", "{m}");
+    assert!(m["error"].as_str().is_some_and(|e| e.contains("other than text")), "{m}");
+    assert_eq!(m["text"], "This is ", "{m}");
+    gone(&[core.prompts()[0]["pid"].as_u64().unwrap()], Duration::from_secs(1)).await;
 }

@@ -20,6 +20,7 @@
 //! - `crash`: exits with code 3 in the middle of the reply
 //! - `tools`: says at the start that it has a tool (the core must refuse it)
 //! - `garbage`: prints something that is not JSON and exits
+//! - `search`: uses a web search in the middle of the reply (the core must end it)
 //! - `pause`: says nothing for a long time after starting (to stop it there)
 //!
 //! The message itself is never repeated in the reply or written anywhere.
@@ -170,6 +171,10 @@ fn reply(args: &[String], old: bool) -> i32 {
         say("Continuing the same chat. ");
     }
     say("This is ");
+    if says("search") {
+        emit(&json!({ "type": "stream_event", "event": { "type": "content_block_start", "index": 2, "content_block": { "type": "server_tool_use", "name": "web_search" } }, "session_id": session }));
+        sleep(Duration::from_secs(30));
+    }
     if says("crash") {
         sleep(Duration::from_millis(300));
         eprintln!("fake agent: crashing as asked");
