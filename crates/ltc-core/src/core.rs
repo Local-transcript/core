@@ -354,7 +354,7 @@ impl Core {
             m if m.starts_with("export.") || m.starts_with("mirror.") => self.export_methods(m, params).await,
             m if m.starts_with("gitlab.") => ok(self.gitlab(m, params).await?),
             m if m.starts_with("agent.") => ok(self.agent_methods(m, params).await?),
-            m if m.starts_with("look.") => Err(RpcError::new(ltc_protocol::codes::METHOD_NOT_FOUND, format!("{m} is not implemented yet"))),
+            m if m.starts_with("look.") => ok(self.look_methods(m, params).await?),
             "live.status" | "live.stop" => ok(self.live_methods(method, params).await?),
             "calendar.config" | "calendar.draft" | "calendar.createEvent" | "calendar.list" => ok(self.calendar_events(method, params).await?),
             m if m.starts_with("retention.") => ok(self.retention_methods(m, params).await?),

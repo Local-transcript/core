@@ -1,0 +1,386 @@
+//! Judging a look: tolerant reading, strict writing, and the readability rule.
+use serde_json::{json, Map, Value};
+
+use super::{fields, read, standard, write, Kind, COLOURS, GROUPS};
+
+/// Why a change is not made. `Shape` means the sender does not speak the format.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Refusal {
+    /// An unknown field or a wrong JSON type. From the agent this ends the reply.
+    Shape(String),
+    /// A value outside what is allowed: the sentence that says so.
+    Value(String),
+    /// Text would be hard to read: the pairs that fail, in table order.
+    Unreadable(Vec<Pair>),
+}
+
+/// One pair of text and background below 4.5:1.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Pair {
+    pub text: String,
+    pub on: String,
+    /// The ratio, rounded down to two places.
+    pub ratio: f64,
+}
+
+pub(crate) const NEEDED: f64 = 4.5;
+
+fn label(name: &str) -> &str {
+    match name {
+        "text" => "Normal text",
+        "muted" => "Secondary text",
+        "faint" => "Placeholder and disabled text",
+        "link" => "Links",
+        "onBar" => "Text on title bars",
+        "onBarSoft" => "Secondary text on dark areas",
+        "barMark" => "Labels on dark areas",
+        "onSelected" => "Selected text",
+        "onButton" => "Button text",
+        "onBrand" => "Text on page heads",
+        "onAccent" => "Text on the main button",
+        "page" => " on the page",
+        "surface" => " on cards",
+        "panel" => " on grey areas",
+        "field" => " in input fields",
+        "wash" => " on warnings",
+        "dots" | "dotsQuiet" => " over the dots",
+        _ => "",
+    }
+}
+
+impl Refusal {
+    /// The line in the chat, and the error the app gets.
+    pub fn sentence(&self) -> String {
+        match self {
+            Refusal::Shape(why) | Refusal::Value(why) => format!("Look not changed: {why}."),
+            Refusal::Unreadable(pairs) => {
+                let shown: Vec<String> = pairs
+                    .iter()
+                    .take(3)
+                    .map(|p| format!("{}{} has {:.2}:1", label(&p.text), label(&p.on), p.ratio))
+                    .collect();
+                let more = match pairs.len().saturating_sub(3) {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                };
+                format!("Look not changed: the text would be hard to read. {}{more}, at least {NEEDED}:1 is needed.", shown.join(", "))
+            }
+        }
+    }
+
+    /// What the agent hears.
+    pub fn data(&self) -> Value {
+        match self {
+            Refusal::Unreadable(pairs) => json!({
+                "error": "unreadable",
+                "pairs": pairs.iter().take(3).map(|p| json!({ "text": p.text, "on": p.on, "ratio": p.ratio, "needed": NEEDED })).collect::<Vec<_>>(),
+                "more": pairs.len().saturating_sub(3),
+            }),
+            Refusal::Shape(why) | Refusal::Value(why) => json!({ "error": "refused", "reason": why }),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ reading
+
+/// `value` as stored for a field, or `None` when it is not one of its values.
+fn valid(kind: Kind, value: &Value) -> Option<Value> {
+    match kind {
+        Kind::Bool => value.as_bool().map(Value::from),
+        Kind::Choice(words) => value.as_str().filter(|v| words.contains(v)).map(Value::from),
+        Kind::Colour => {
+            let hex = value.as_str()?.strip_prefix('#')?;
+            (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("#{}", hex.to_ascii_lowercase()).into())
+        }
+        Kind::Number { min, max, step } => {
+            let n = value.as_f64().filter(|n| (min..=max).contains(n))?;
+            // Two places are enough for every step; this hides 0.8500000000001.
+            let n = ((n / step).round() * step * 100.0).round() / 100.0;
+            Some(if n.fract() == 0.0 { json!(n as i64) } else { json!(n) })
+        }
+    }
+}
+
+/// The look as it is shown: every field, each missing or unknown value standard.
+pub(crate) fn effective(stored: &Value) -> Value {
+    let mut look = standard();
+    for (path, kind, _) in fields() {
+        if let Some(v) = read(stored, &path).and_then(|v| valid(kind, v)) {
+            write(&mut look, &path, v);
+        }
+    }
+    look
+}
+
+// ------------------------------------------------------------------ writing
+
+fn right_type(kind: Kind, value: &Value) -> bool {
+    match kind {
+        Kind::Bool => value.is_boolean(),
+        Kind::Number { .. } => value.is_number(),
+        Kind::Colour | Kind::Choice(_) => value.is_string(),
+    }
+}
+
+fn expected(path: &str, kind: Kind) -> String {
+    let name = path.strip_prefix("colors.").unwrap_or(path);
+    match kind {
+        Kind::Bool => format!("{name} is yes or no"),
+        Kind::Colour => format!("{name} must be a colour like #1a2b3c"),
+        Kind::Choice(words) => format!("{name} can be {}", words.join(", ")),
+        Kind::Number { min, max, .. } => format!("{name} can be {min} to {max}"),
+    }
+}
+
+/// `base` (a stored look) with `changes` written over it. All or nothing; a
+/// wrong shape wins over a wrong value, wherever it is.
+pub(crate) fn merged(base: &Value, changes: &Value) -> Result<Value, Refusal> {
+    let shape = |why: String| Err(Refusal::Shape(why));
+    let Some(top) = changes.as_object() else { return shape("the changes must be an object".into()) };
+    let mut leaves: Vec<(String, &Value)> = Vec::new();
+    for (key, value) in top {
+        if GROUPS.contains(&key.as_str()) {
+            let Some(group) = value.as_object() else { return shape(format!("{key} must be an object")) };
+            leaves.extend(group.iter().map(|(k, v)| (format!("{key}.{k}"), v)));
+        } else if key.contains('.') {
+            return shape("there is no such setting".into());
+        } else {
+            leaves.push((key.clone(), value));
+        }
+    }
+    let table = fields();
+    let mut checked = Vec::new();
+    let mut wrong = None;
+    for (path, value) in leaves {
+        // The version of the format, as a whole look carries it.
+        if path == "format" {
+            match value.as_u64() {
+                Some(super::FORMAT) => continue,
+                Some(_) => wrong = wrong.or(Some("this app's looks have format 1".to_string())),
+                None => return shape("format must be a number".into()),
+            }
+            continue;
+        }
+        let Some((_, kind, _)) = table.iter().find(|(p, ..)| *p == path) else { return shape("there is no such setting".into()) };
+        if !right_type(*kind, value) {
+            return shape(expected(&path, *kind));
+        }
+        match valid(*kind, value) {
+            Some(v) => checked.push((path, v)),
+            None => wrong = wrong.or(Some(expected(&path, *kind))),
+        }
+    }
+    if let Some(why) = wrong {
+        return Err(Refusal::Value(why));
+    }
+    let mut look = if base.is_object() { base.clone() } else { Value::Object(Map::new()) };
+    for (path, value) in checked {
+        write(&mut look, &path, value);
+    }
+    Ok(look)
+}
+
+// -------------------------------------------------------------- readability
+
+type Rgb = [u8; 3];
+
+fn rgb(hex: &str) -> Rgb {
+    let n = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
+    [(n >> 16) as u8, (n >> 8) as u8, n as u8]
+}
+
+fn lightness(c: Rgb) -> f64 {
+    let [r, g, b] = c.map(|byte| {
+        let v = f64::from(byte) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn ratio(a: Rgb, b: Rgb) -> f64 {
+    let (a, b) = (lightness(a), lightness(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The contrast of two `#rrggbb` colours.
+pub(super) fn contrast(a: &str, b: &str) -> f64 {
+    ratio(rgb(a), rgb(b))
+}
+
+fn mix(top: Rgb, below: Rgb, share: f64) -> Rgb {
+    [0, 1, 2].map(|i| (f64::from(top[i]) * share + f64::from(below[i]) * (1.0 - share)).round() as u8)
+}
+
+/// Text and what it stands on, in the order they are reported.
+const PAIRS: &[(&str, &str)] = &[
+    ("text", "page"),
+    ("text", "surface"),
+    ("text", "panel"),
+    ("text", "field"),
+    ("text", "wash"),
+    ("muted", "page"),
+    ("muted", "surface"),
+    ("muted", "panel"),
+    ("muted", "wash"),
+    ("faint", "surface"),
+    ("faint", "panel"),
+    ("faint", "field"),
+    ("faint", "wash"),
+    ("link", "page"),
+    ("link", "surface"),
+    ("link", "panel"),
+    ("link", "wash"),
+    ("onBar", "bar"),
+    ("onBarSoft", "bar"),
+    ("barMark", "bar"),
+    ("onSelected", "selected"),
+    ("onBarSoft", "selected"),
+    ("barMark", "selected"),
+    ("onButton", "button"),
+    ("onBrand", "brand"),
+    ("onAccent", "accent"),
+];
+/// Only while dots are on.
+const DOT_PAIRS: &[(&str, &str)] = &[("onBrand", "dots"), ("text", "dotsQuiet")];
+
+/// The pairs of an [`effective`] look below 4.5:1. A pair is skipped only if
+/// both of its colours are the standard ones.
+pub(crate) fn unreadable(look: &Value) -> Vec<Pair> {
+    let colour = |name: &str| look["colors"][name].as_str().unwrap_or("#000000").to_string();
+    let standard = |name: &str| COLOURS.iter().any(|(n, v)| *n == name && *v == colour(name));
+    let dots = look["dots"] == true;
+    let mut out = Vec::new();
+    let mut judge = |text: &str, on: &str, r: f64| {
+        if r < NEEDED {
+            out.push(Pair { text: text.into(), on: on.into(), ratio: (r * 100.0).floor() / 100.0 });
+        }
+    };
+    for (text, on) in PAIRS.iter().chain(DOT_PAIRS.iter().filter(|_| dots)) {
+        if !(standard(text) && standard(on)) {
+            judge(text, on, ratio(rgb(&colour(text)), rgb(&colour(on))));
+        }
+    }
+    // The recording screen: accent dots at 55 % behind the text on the bar.
+    if dots && !(standard("onBar") && standard("accent") && standard("bar")) {
+        let behind = mix(rgb(&colour("accent")), rgb(&colour("bar")), 0.55);
+        judge("onBar", "dots", ratio(rgb(&colour("onBar")), behind));
+    }
+    out
+}
+
+// ------------------------------------------------------------------- words
+
+/// What differs between two effective looks, in the chat's words.
+pub(crate) fn words(before: &Value, after: &Value) -> Vec<&'static str> {
+    let changed = |path: &str| read(before, path) != read(after, path);
+    let mut out = Vec::new();
+    if changed("base") {
+        out.push(if after["base"] == "dark" { "dark" } else { "light" });
+    }
+    if before["colors"] != after["colors"] || changed("shadow.color") {
+        out.push("colours");
+    }
+    for (path, word) in [("corners", "corners"), ("frame", "frames")] {
+        if changed(path) {
+            out.push(word);
+        }
+    }
+    if changed("shadow.kind") || changed("shadow.depth") {
+        out.push("shadow");
+    }
+    for (path, word) in [("spacing", "spacing"), ("caps", "capitals"), ("dots", "dots"), ("motion", "motion")] {
+        if changed(path) {
+            out.push(word);
+        }
+    }
+    if before["fonts"] != after["fonts"] {
+        out.push("fonts");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shared_readability_examples() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!("readability-examples.json")).unwrap();
+        assert!(rows.len() >= 13);
+        for row in rows {
+            let r = ratio(rgb(row["text"].as_str().unwrap()), rgb(row["on"].as_str().unwrap()));
+            assert_eq!(format!("{:.2}", (r * 100.0).floor() / 100.0), row["shown"].as_str().unwrap(), "{row}");
+            assert_eq!(r >= NEEDED, row["ok"].as_bool().unwrap(), "{row}");
+        }
+    }
+
+    #[test]
+    fn standard_passes_and_only_changed_pairs_count() {
+        let look = standard();
+        assert_eq!(unreadable(&look), []);
+        let only_button = merged(&look, &json!({ "colors": { "button": "#0000FF" } })).unwrap();
+        assert_eq!(only_button["colors"]["button"], "#0000ff");
+        assert_eq!(unreadable(&only_button), []);
+        // White on yellow: every card pair, the first one named.
+        let yellow = merged(&look, &json!({ "colors": { "surface": "#ffff00", "text": "#ffffff" } })).unwrap();
+        let pairs = unreadable(&yellow);
+        assert_eq!(pairs.len(), 7, "{pairs:?}");
+        let why = Refusal::Unreadable(pairs);
+        assert!(why.sentence().starts_with("Look not changed: the text would be hard to read. Normal text on the page has 1.00:1"), "{}", why.sentence());
+        assert!(why.sentence().contains("and 4 more"), "{}", why.sentence());
+        assert_eq!(why.data()["pairs"].as_array().unwrap().len(), 3);
+        // The dot pairs count only while dots are on.
+        let pale = merged(&look, &json!({ "colors": { "dots": "#101010" } })).unwrap();
+        assert_eq!(unreadable(&pale).len(), 1);
+        assert_eq!(unreadable(&merged(&pale, &json!({ "dots": false })).unwrap()), []);
+    }
+
+    #[test]
+    fn writing_is_strict_and_all_or_nothing() {
+        let look = standard();
+        let shape = |changes: Value| assert!(matches!(merged(&look, &changes), Err(Refusal::Shape(_))), "{changes}");
+        shape(json!([]));
+        shape(json!({ "css": "body{}" }));
+        shape(json!({ "colors": { "nothing": "#000000" } }));
+        shape(json!({ "colors": "#000000" }));
+        shape(json!({ "colors.page": "#000000" }));
+        shape(json!({ "corners": "4" }));
+        shape(json!({ "caps": 1 }));
+        // A wrong shape wins over a wrong value.
+        shape(json!({ "base": "blue", "extra": 1 }));
+        let value = |changes: Value, says: &str| {
+            let out = merged(&look, &changes);
+            assert!(matches!(&out, Err(Refusal::Value(why)) if why.contains(says)), "{changes} {out:?}");
+        };
+        value(json!({ "corners": 21 }), "corners can be 0 to 20");
+        value(json!({ "corners": 4, "frame": 0.5 }), "frame can be 1 to 4");
+        value(json!({ "colors": { "page": "red" } }), "page must be a colour");
+        value(json!({ "colors": { "page": "#fff" } }), "page must be a colour");
+        value(json!({ "base": "url(x)" }), "base can be light, dark");
+        value(json!({ "fonts": { "text": "archivo" } }), "fonts.text can be");
+        let rounded = merged(&look, &json!({ "corners": 3.6, "spacing": 0.83, "frame": 2.2, "format": 1 })).unwrap();
+        assert_eq!((&rounded["corners"], &rounded["spacing"], &rounded["frame"]), (&json!(4), &json!(0.85), &json!(2)));
+    }
+
+    #[test]
+    fn reading_is_tolerant_and_keeps_what_it_does_not_know() {
+        let newer = json!({ "format": 2, "corners": 99, "glow": 3, "colors": { "page": "#123456", "halo": "x" } });
+        let shown = effective(&newer);
+        assert_eq!((&shown["format"], &shown["corners"], &shown["colors"]["page"]), (&json!(1), &json!(0), &json!("#123456")));
+        assert!(shown.get("glow").is_none());
+        let changed = merged(&newer, &json!({ "corners": 8 })).unwrap();
+        assert_eq!((&changed["glow"], &changed["colors"]["halo"]), (&json!(3), &json!("x")));
+    }
+
+    #[test]
+    fn the_words_name_what_changed() {
+        let look = standard();
+        let changes = json!({ "base": "dark", "corners": 14, "shadow": { "kind": "none" }, "fonts": { "text": "system" } });
+        assert_eq!(words(&look, &merged(&look, &changes).unwrap()), ["dark", "corners", "shadow", "fonts"]);
+        assert_eq!(words(&look, &look), [""; 0]);
+    }
+}
