@@ -55,6 +55,8 @@ async fn meetings_round_trip_with_events_and_full_delete() {
     let (daemon, client) = start().await;
     let hello = client.call("core.hello", json!({})).await.unwrap();
     assert_eq!(hello["protocol"], ltc_protocol::PROTOCOL_VERSION);
+    // The app replaces a running core older than this.
+    assert_eq!(hello["version"], ltc_protocol::VERSION);
 
     let watcher = Client::connect(&daemon.socket).await.unwrap();
     let mut events = watcher.subscribe(&["meeting."]).await.unwrap();

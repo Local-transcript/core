@@ -14,7 +14,7 @@ use crate::util::lock;
 
 const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 const MAX: usize = 300;
-const NOT_NOTED: &str = "Nothing was sent, because it could not be noted in Network activity. Check that you are allowed to open and change your settings file, then try again.";
+const NOT_NOTED: &str = "Nothing was sent, because it could not be noted in Network activity. Check that you are allowed to open and change your settings file, and that the disk is not full, then try again.";
 /// Finding the calendar server takes many requests in a row: one entry a server.
 pub(crate) const CALENDAR_SEARCH: &str = "Looked for your calendar server";
 
@@ -49,7 +49,9 @@ pub fn host_of(url_or_host: &str) -> String {
         },
         _ => {
             let s = url_or_host.split("://").last().unwrap_or(url_or_host);
-            s.split(['/', '?', '#']).next().filter(|h| !h.is_empty()).unwrap_or(url_or_host).to_string()
+            // Without "https://" a login stays in front of the host: never noted.
+            let host = s.split(['/', '?', '#']).next().and_then(|a| a.rsplit('@').next()).filter(|h| !h.is_empty());
+            host.unwrap_or_else(|| url_or_host.rsplit('@').next().unwrap_or_default()).to_string()
         }
     }
 }
@@ -124,6 +126,12 @@ mod tests {
         assert_eq!(host_of("https://api.openai.com/v1"), "api.openai.com");
         assert_eq!(host_of("http://localhost:8080/api"), "localhost:8080");
         assert_eq!(host_of("api.anthropic.com (via Claude Code)"), "api.anthropic.com (via Claude Code)");
+        for typed in ["bob:hunter2@cal.example/dav", "bob@x.example:hunter2@cal.example", "//bob:hunter2@cal.example"] {
+            assert!(!host_of(typed).contains("hunter2"), "{typed} -> {}", host_of(typed));
+        }
+        assert_eq!(host_of("bob:hunter2@cal.example/dav"), "cal.example");
+        assert_eq!(host_of("cal.example/dav/bob@x.example/"), "cal.example");
+        assert_eq!(host_of("bob:hunter2@"), "");
         let now = KEEP_MS * 2;
         let old = json!([{ "at": 1, "host": "x" }, { "at": now - 5, "host": "y" }]).to_string();
         let out = prepend(&Value::String(old), json!({ "at": now, "host": "z" }), now);
