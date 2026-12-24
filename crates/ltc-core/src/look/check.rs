@@ -202,7 +202,7 @@ pub(crate) fn merged(base: &Value, changes: &Value) -> Result<Value, Refusal> {
 
 type Rgb = [u8; 3];
 
-fn rgb(hex: &str) -> Rgb {
+pub(super) fn rgb(hex: &str) -> Rgb {
     let n = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
     [(n >> 16) as u8, (n >> 8) as u8, n as u8]
 }
@@ -219,7 +219,7 @@ fn lightness(c: Rgb) -> f64 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-fn ratio(a: Rgb, b: Rgb) -> f64 {
+pub(super) fn ratio(a: Rgb, b: Rgb) -> f64 {
     let (a, b) = (lightness(a), lightness(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }

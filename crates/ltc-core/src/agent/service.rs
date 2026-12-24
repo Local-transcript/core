@@ -846,6 +846,21 @@ mod tests {
         panic!("the reply did not end");
     }
 
+    #[test]
+    fn the_look_instructions_name_every_colour_and_no_field_that_does_not_exist() {
+        let text = LOOK_SKILLS.join("\n\n");
+        let (colours, _) = text.split_once("## Where each colour shows").unwrap().1.split_once("\n## ").unwrap();
+        for (name, _) in crate::look::COLOURS {
+            assert!(colours.contains(&format!("`{name}`")), "{name} is not explained");
+        }
+        // Everything in code marks, anywhere in the text, is a field, a tool or a value of theirs.
+        let mut known: Vec<String> = crate::look::fields().iter().flat_map(|(path, ..)| path.split('.').map(str::to_string).collect::<Vec<_>>()).collect();
+        known.extend(["look_get", "look_list", "look_set", "look_use", "look_save", "partial", "false", "off"].map(str::to_string));
+        for word in text.split('`').skip(1).step_by(2) {
+            assert!(known.iter().any(|k| k == word), "`{word}` is not a real name");
+        }
+    }
+
     #[tokio::test]
     async fn look_actions_are_offered_only_to_an_app_that_can_show_them() {
         let root = tempfile::tempdir().unwrap();

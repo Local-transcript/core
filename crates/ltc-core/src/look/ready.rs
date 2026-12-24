@@ -103,7 +103,18 @@ pub(super) fn from_appearance(raw: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::look::check::{ratio, rgb};
     use crate::look::unreadable;
+
+    /// The rules the agent is given for a dark or quiet look (skills/about-this-app-look.md).
+    #[test]
+    fn night_follows_the_rules_the_agent_gets_for_a_dark_look() {
+        let night = night();
+        let colour = |name: &str| rgb(night["colors"][name].as_str().unwrap());
+        assert!(ratio(colour("brand"), colour("panel")) < 1.5, "brand stays close to panel");
+        assert!(ratio(colour("brand"), rgb("#000000")) < 2.0, "brand is calm and dark");
+        assert!(ratio(colour("accent"), colour("brand")) >= 3.0, "accent stands out from brand");
+    }
 
     #[test]
     fn every_ready_made_look_is_complete() {
