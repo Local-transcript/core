@@ -164,8 +164,13 @@ impl Core {
         tokio::spawn(async move { core.run_live(session).await });
     }
 
+    /// Whether a live session of `id` still has a transcript to deliver.
+    pub(crate) fn live_pending(&self, id: &str) -> bool {
+        lock(&self.live_sessions).get(id).is_some_and(|s| !s.cancelled.load(Ordering::SeqCst) && lock(&s.state).status != "failed")
+    }
+
     /// Before the recorder stops: take its last audio, including the utterance
-    /// still being spoken. Returns whether a live session runs for `id`.
+    /// still being spoken. Returns whether a transcript will follow.
     pub(crate) fn final_live_feed(&self, id: &str) -> bool {
         let Some(session) = lock(&self.live_sessions).get(id).cloned() else { return false };
         session.feed(&crate::recorder::live_take(), true);
@@ -175,10 +180,10 @@ impl Core {
             s.drain_total = s.queue.len() + usize::from(s.working);
             s.status = if s.drain_total > 0 { "finishing" } else { "stopped" };
         }
-        let failed = s.status == "failed";
+        let follows = s.status != "failed" && !session.cancelled.load(Ordering::SeqCst);
         drop(s);
         self.emit("live.state", session.snapshot());
-        !failed
+        follows
     }
 
     async fn run_live(self: Arc<Self>, session: Arc<Session>) {

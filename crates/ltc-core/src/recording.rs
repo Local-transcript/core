@@ -2,6 +2,7 @@
 //! owns the meeting record from the first second and publishes
 //! `recording.state` / `recording.levels` events, so any client (GUI, `ltc`,
 //! TUI) can show a running recording or stop it.
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -228,13 +229,30 @@ impl Core {
         let Some(id) = recorder::status(false).meeting_id else {
             return Err(failed("No recording is running."));
         };
+        self.close_recording(id, off(recorder::stop)).await
+    }
+
+    /// Stop of the recording `id`; `stop` closes the recorder, which takes a
+    /// while (the sound server's last audio, a slow meeting folder).
+    async fn close_recording(self: &Arc<Self>, id: String, stop: impl Future<Output = Result<Result<recorder::StopReply, String>, RpcError>>) -> Result<Value, RpcError> {
+        // The live text becomes the transcript once its queue drained. Say so
+        // before the session hears of Stop: it may finish while the recorder is
+        // still closing, and its result has to be the later write.
+        let marked = self.live_pending(&id);
+        if marked {
+            let (dir, mid) = (self.data_dir().to_path_buf(), id.clone());
+            let processing = Map::from_iter([("transcriptionStatus".to_string(), json!("processing"))]);
+            // A database that fails here must not keep the recorder running;
+            // the patch below reports it.
+            let _ = off(move || db::patch(&mut db::open(&dir)?, "meetings", &mid, processing)).await;
+        }
         // Live transcription takes the last audio before the recorder stops.
         let live_running = self.final_live_feed(&id);
-        let reply = off(recorder::stop).await?.map_err(failed)?;
+        let reply = stop.await?.map_err(failed)?;
         let mut patch = Map::new();
-        if live_running {
-            // The live text becomes the transcript once its queue drained.
-            patch.insert("transcriptionStatus".into(), json!("processing"));
+        if marked && !live_running {
+            // Turned off or failed in between: nothing will follow.
+            patch.insert("transcriptionStatus".into(), json!("not_started"));
         }
         if let Some(log) = self.host_recording_stopped().await {
             patch.insert("soundServerLog".into(), json!(log));
@@ -310,6 +328,69 @@ async fn off<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A core with the meeting `m1` being recorded with live text (nothing said).
+    fn recording_live(root: &std::path::Path) -> Arc<Core> {
+        let core = Core::open(crate::core::CoreConfig {
+            data_dir: root.join("data"),
+            models_dir: Some(root.join("models")),
+            whisper_cli: None,
+            diarize_dir: None,
+            mirror_dir: Some(root.join("folders")),
+            calendar_allowed_hosts: crate::core::all_hosts(),
+        })
+        .unwrap();
+        let meeting = json!({ "id": "m1", "title": "t", "createdAt": 1, "startedAt": 1, "transcriptionStatus": "not_started" });
+        db::put(&mut db::open(&root.join("data")).unwrap(), "meetings", &meeting).unwrap();
+        core.start_live("m1".into(), "base".into(), None);
+        core
+    }
+
+    fn stopped() -> recorder::StopReply {
+        recorder::StopReply { mime_type: "audio/ogg".into(), duration_ms: 1000, chunk_count: 1, unsaved_chunks: 0, mirror_ok: true, diagnostics: Default::default() }
+    }
+
+    async fn live_ended(core: &Arc<Core>) {
+        while !core.live_methods("live.status", json!({ "meetingId": "m1" })).await.unwrap().is_null() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn status_of_m1(root: &std::path::Path) -> Value {
+        db::get(&db::open(&root.join("data")).unwrap(), "meetings", "m1").unwrap()["transcriptionStatus"].clone()
+    }
+
+    #[tokio::test]
+    async fn live_text_done_before_the_recorder_closed_does_not_leave_processing() {
+        let root = tempfile::tempdir().unwrap();
+        let core = recording_live(root.path());
+        let close = async {
+            live_ended(&core).await;
+            Ok(Ok(stopped()))
+        };
+        core.close_recording("m1".into(), close).await.unwrap();
+        assert_eq!(status_of_m1(root.path()), "not_started");
+    }
+
+    #[tokio::test]
+    async fn live_text_turned_off_does_not_leave_processing() {
+        let root = tempfile::tempdir().unwrap();
+        let core = recording_live(root.path());
+        core.live_methods("live.stop", json!({})).await.unwrap();
+        core.close_recording("m1".into(), async { Ok(Ok(stopped())) }).await.unwrap();
+        live_ended(&core).await;
+        assert_eq!(status_of_m1(root.path()), "not_started");
+    }
+
+    #[tokio::test]
+    async fn a_recorder_that_fails_to_close_does_not_leave_processing() {
+        let root = tempfile::tempdir().unwrap();
+        let core = recording_live(root.path());
+        let failing = async { Ok(Err("The recorder did not stop.".to_string())) };
+        assert!(core.close_recording("m1".into(), failing).await.is_err());
+        live_ended(&core).await;
+        assert_eq!(status_of_m1(root.path()), "not_started");
+    }
 
     #[test]
     fn ids_are_uuid_v4() {
