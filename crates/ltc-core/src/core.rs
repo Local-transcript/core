@@ -197,6 +197,11 @@ impl Core {
             // The daemon owns the process; it handles core.shutdown before reaching here.
             "core.shutdown" | "events.subscribe" => Err(RpcError::failed(format!("{method} is handled by the daemon"))),
 
+            "settings.get" if params["withState"] == json!(true) && params.get("key").and_then(Value::as_str).is_none() => {
+                let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
+                let (values, readable) = blocking(move || Ok(crate::settings::load_with_state(&dir, &key))).await?;
+                ok(json!({ "values": values, "readable": readable, "message": (!readable).then_some(crate::settings::CANNOT_READ) }))
+            }
             "settings.get" => {
                 let all = self.engine_call("native_settings_load", json!({})).await?;
                 match params.get("key").and_then(Value::as_str) {
@@ -356,6 +361,10 @@ impl Core {
             m if m.starts_with("agent.") => ok(self.agent_methods(m, params).await?),
             m if m.starts_with("look.") => ok(self.look_methods(m, params).await?),
             "live.status" | "live.stop" => ok(self.live_methods(method, params).await?),
+            "calendar.test" | "calendar.probe" | "calendar.send" => {
+                self.note_calendar_request(method, &params).await?;
+                ok(self.engine_call(engine_command(method).unwrap_or_default(), params).await?)
+            }
             "calendar.config" | "calendar.draft" | "calendar.createEvent" | "calendar.list" => ok(self.calendar_events(method, params).await?),
             m if m.starts_with("retention.") => ok(self.retention_methods(m, params).await?),
             "migrate.scan" | "migrate.importFiles" => {

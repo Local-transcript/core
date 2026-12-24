@@ -15,6 +15,8 @@ Be concise. State what changed and the command that verified it.
   `ltc schema` pick it up. Tests fail when a method has no handler
   (`every_catalogue_method_is_handled`) or no CLI form (`every_method_has_a_cli_form`).
   Bump `PROTOCOL_VERSION` on any breaking change.
+- **A changed core gets a new version** (`Cargo.toml`, the app release that
+  first ships it). The app replaces a running core only when it is older.
 - **The UI does not do work.** Recording, transcription, storage, summaries and
   integrations live here. If a client needs logic, add a method; don't port the
   logic into the client.

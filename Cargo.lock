@@ -1515,7 +1515,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "ltc"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "clap",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "ltc-core"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -1552,7 +1552,7 @@ dependencies = [
 
 [[package]]
 name = "ltc-protocol"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1561,7 +1561,7 @@ dependencies = [
 
 [[package]]
 name = "ltcd"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "ltc-core",
  "ltc-protocol",

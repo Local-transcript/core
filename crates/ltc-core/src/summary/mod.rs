@@ -104,7 +104,11 @@ impl LlmConfig {
     pub fn destination(&self) -> Option<String> {
         match self.preset.as_str() {
             "claude" => Some("api.anthropic.com (via Claude Code)".into()),
-            "opencode" => self.model.split('/').next().filter(|p| !p.is_empty() && self.model.contains('/')).map(|p| format!("{p} (via OpenCode)")),
+            // Without a `provider/` in the name OpenCode chooses, and may still send.
+            "opencode" => Some(match self.model.split_once('/') {
+                Some((p, _)) if !p.is_empty() => format!("{p} (via OpenCode)"),
+                _ => "the provider OpenCode chooses".into(),
+            }),
             _ => {
                 let host = url::Url::parse(&self.base_url).ok()?.host_str()?.to_string();
                 (!matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")).then(|| self.base_url.clone())
@@ -459,7 +463,7 @@ impl Core {
                     return Err(failed(format!("Set up the AI assistant first: {p}.")));
                 }
                 if let Some(where_) = config.destination() {
-                    self.log_network(&where_, &format!("Summarized \"{title}\" (preview)"), "Full transcript").await;
+                    self.note_first(&where_, &format!("Summarized \"{title}\" (preview)"), "Full transcript").await?;
                 }
                 let (parsed, session) = tokio::task::spawn_blocking(move || summarize_blocking(&config, &title, &transcript))
                     .await
@@ -477,7 +481,13 @@ impl Core {
                     _ => LlmConfig::from_setting(&self.settings_map().await["llm-config"]),
                 };
                 if let Some(where_) = config.destination() {
-                    self.log_network(&where_, "Tested the AI assistant connection", "A one-word test prompt").await;
+                    let (why, sent) = ("Tested the AI assistant connection", "A one-word test prompt");
+                    // OpenCode and Claude Code are only asked for their version and models.
+                    if config.local_agent() {
+                        self.log_network(&where_, why, sent).await;
+                    } else {
+                        self.note_first(&where_, why, sent).await?;
+                    }
                 }
                 let models = tokio::task::spawn_blocking(move || test_blocking(&config)).await.map_err(|e| failed(e.to_string()))?.map_err(failed)?;
                 Ok(json!({ "models": models }))
@@ -519,7 +529,11 @@ impl Core {
         let title = meeting["title"].as_str().unwrap_or("").to_string();
         let markdown = transcript_markdown(&meeting, &segments);
         if let Some(where_) = config.destination() {
-            self.log_network(&where_, &format!("Summarized \"{title}\""), &format!("Full transcript ({} lines)", segments.len())).await;
+            let noted = self.note_first(&where_, &format!("Summarized \"{title}\""), &format!("Full transcript ({} lines)", segments.len())).await;
+            if let Err(e) = noted {
+                self.emit("job.progress", json!({ "job": "summary", "meetingId": id, "stage": "failed", "error": e.message }));
+                return Err(e);
+            }
         }
         self.emit("job.progress", json!({ "job": "summary", "meetingId": id, "stage": "running" }));
         let cfg = config.clone();

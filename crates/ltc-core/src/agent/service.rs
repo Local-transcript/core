@@ -472,7 +472,7 @@ impl Core {
         blocking(move || {
             crate::settings::set(&dir, &key, LOOK_SWITCH, value).map_err(|e| {
                 eprintln!("ltcd: {e}");
-                SWITCH_NOT_SAVED.into()
+                if e == crate::settings::CANNOT_READ { e } else { SWITCH_NOT_SAVED.into() }
             })
         })
         .await?;
@@ -1144,6 +1144,19 @@ mod tests {
         assert!(call(&core, "agent.send", json!({ "text": "hello" })).await.is_err());
     }
 
+    /// Read up to the last event of the reply, sent just after it reads as ended.
+    async fn ended_event(events: &mut tokio::sync::broadcast::Receiver<Value>) {
+        let ended = async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event["type"] == "agent.changed" && event["change"] == "updated" {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), ended).await.expect("the reply never ended");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn nothing_is_sent_without_a_network_entry() {
@@ -1151,10 +1164,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (core, fake) = with_fake(root.path());
         call(&core, "agent.connect", json!({})).await.unwrap();
+        let mut events = core.subscribe();
         let id = call(&core, "agent.send", json!({ "text": "hello" })).await.unwrap()["chatId"].clone();
+        ended_event(&mut events).await;
         let before = finished(&core, &id).await;
         let chats = call(&core, "agent.chats", json!({})).await.unwrap();
-        let mut events = core.subscribe();
         // The settings file (the log) cannot be replaced; the chats still can.
         let mode = |m| std::fs::set_permissions(core.data_dir(), std::fs::Permissions::from_mode(m)).unwrap();
         mode(0o500);
@@ -1194,12 +1208,13 @@ mod tests {
         let (core, fake) = with_fake(root.path());
         call(&core, "agent.connect", json!({})).await.unwrap();
         *lock(&fake.account) = "/accounts/second".into();
+        let mut events = core.subscribe();
         let id = call(&core, "agent.send", json!({ "text": "hello" })).await.unwrap()["chatId"].clone();
+        ended_event(&mut events).await;
         let before = finished(&core, &id).await;
         let saved = std::fs::read(chat_file(core.data_dir(), id.as_str().unwrap())).unwrap();
 
         *lock(&fake.account) = String::new();
-        let mut events = core.subscribe();
         let refused = call(&core, "agent.send", json!({ "text": "again", "chatId": id })).await.unwrap_err();
         assert!(refused.message.contains("another Claude account"), "{}", refused.message);
         assert_eq!(fake.runs.load(Ordering::SeqCst), 1);

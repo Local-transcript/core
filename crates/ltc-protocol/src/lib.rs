@@ -23,6 +23,10 @@ pub use catalogue::{method, Method, Param, EVENTS, METHODS};
 /// Bumped on any breaking change of a method, event or the framing.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// The version of this core, the app release that first ships it. A client
+/// replaces a running core older than the one it was built with.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Largest line we accept (a JSON header; bulk data goes in the binary part).
 pub const MAX_LINE: usize = 64 * 1024 * 1024;
 /// Largest binary part (a long recording track).

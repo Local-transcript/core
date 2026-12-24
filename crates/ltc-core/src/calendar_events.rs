@@ -527,6 +527,21 @@ impl Core {
         Ok(m)
     }
 
+    /// The entry for a request whose transport the app built (`calendar.test`,
+    /// `.probe`, `.send`); one without an address goes nowhere.
+    pub(crate) async fn note_calendar_request(&self, method: &str, params: &Value) -> Result<(), RpcError> {
+        let request = &params["request"];
+        let Some(endpoint) = request["endpoint"].as_str() else { return Ok(()) };
+        let login = ["password", "token"].iter().any(|k| request[*k].as_str().is_some_and(|v| !v.is_empty()));
+        let (why, sent) = match method {
+            "calendar.test" => ("Tested the calendar connection", "Account sign-in"),
+            "calendar.probe" if login => (crate::netlog::CALENDAR_SEARCH, "Account sign-in"),
+            "calendar.probe" => (crate::netlog::CALENDAR_SEARCH, "Nothing (read only)"),
+            _ => ("Sent a calendar request", "Account sign-in and the request (it may hold event details)"),
+        };
+        self.note_first(endpoint, why, sent).await
+    }
+
     async fn send_calendar(&self, req: CalendarCreateRequest) -> Result<String, RpcError> {
         let allowed = self.engine.config.calendar_allowed_hosts.clone();
         tokio::task::spawn_blocking(move || crate::calendar::send(&req, &allowed)).await.map_err(failed)?.map_err(failed)
@@ -589,9 +604,9 @@ impl Core {
                 let tz = text("timeZone").unwrap_or_else(system_time_zone);
                 let n = draft.attendees.len();
                 let sent = format!("Event title, time, description{}", if n > 0 { format!(", {n} invitee e-mail{}", if n == 1 { "" } else { "s" }) } else { String::new() });
-                let host = if c.server_url.is_empty() { "graph.microsoft.com".to_string() } else { c.server_url.clone() };
-                self.log_network(&host, &format!("Added \"{}\" to the calendar", draft.title), &sent).await;
-                self.send_calendar(create_request(&c, &draft, &uid, &tz)).await?;
+                let request = create_request(&c, &draft, &uid, &tz);
+                self.note_first(&request.endpoint, &format!("Added \"{}\" to the calendar", draft.title), &sent).await?;
+                self.send_calendar(request).await?;
                 let mut record = json!({ "uid": uid, "provider": c.provider, "title": draft.title, "startIso": draft.start_iso, "createdAt": created_at });
                 if let Some(i) = &item {
                     record["item"] = json!(i);
@@ -623,9 +638,9 @@ impl Core {
                     return Err(failed(p));
                 }
                 let (start, end) = (params["start"].as_i64().ok_or_else(|| failed("start (ms) is required"))?, params["end"].as_i64().ok_or_else(|| failed("end (ms) is required"))?);
-                let host = if c.server_url.is_empty() { "graph.microsoft.com".to_string() } else { c.server_url.clone() };
-                self.log_network(&host, "Listed calendar events", "Account + date range").await;
-                let raw = self.send_calendar(fetch_request(&c, start, end)).await?;
+                let request = fetch_request(&c, start, end);
+                self.note_first(&request.endpoint, "Listed calendar events", "Account + date range").await?;
+                let raw = self.send_calendar(request).await?;
                 Ok(json!({ "provider": c.provider, "raw": raw }))
             }
             _ => Err(RpcError::new(ltc_protocol::codes::METHOD_NOT_FOUND, format!("Unknown method: {method}"))),

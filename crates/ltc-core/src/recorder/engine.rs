@@ -36,7 +36,7 @@ pub struct DiagEvent {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Diagnostics {
     pub inputs: Vec<InputStats>,
