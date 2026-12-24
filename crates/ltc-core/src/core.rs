@@ -361,6 +361,10 @@ impl Core {
             m if m.starts_with("agent.") => ok(self.agent_methods(m, params).await?),
             m if m.starts_with("look.") => ok(self.look_methods(m, params).await?),
             "live.status" | "live.stop" => ok(self.live_methods(method, params).await?),
+            "calendar.test" | "calendar.probe" | "calendar.send" => {
+                self.note_calendar_request(method, &params).await?;
+                ok(self.engine_call(engine_command(method).unwrap_or_default(), params).await?)
+            }
             "calendar.config" | "calendar.draft" | "calendar.createEvent" | "calendar.list" => ok(self.calendar_events(method, params).await?),
             m if m.starts_with("retention.") => ok(self.retention_methods(m, params).await?),
             "migrate.scan" | "migrate.importFiles" => {

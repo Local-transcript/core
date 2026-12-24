@@ -81,6 +81,11 @@ Override with `LTC_DATA_DIR`, `LTC_MODELS_DIR`, `LTC_SOCKET`, `WHISPER_CLI_PATH`
 Nothing leaves the computer unless you set it up: model downloads (Hugging Face)
 and the calendar server you configure. No telemetry, no accounts.
 
+Calendar, GitLab and summary requests are noted in the network log before they
+go out, and refused if the entry cannot be written (a server on this computer is
+used either way). Model downloads carry nothing of yours and are not held up;
+`ltc models download` leaves no entry.
+
 **Agent chat** (`agent.*`) is off until you connect your own Claude Code
 (`ltc agent connect`). Then each message you send goes to Anthropic through your
 own Claude account, and only when you send one. The core gives the agent the

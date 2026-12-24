@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use ltc_protocol::RpcError;
 use serde_json::{json, Value};
 
 use crate::core::Core;
@@ -13,6 +14,9 @@ use crate::util::lock;
 
 const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 const MAX: usize = 300;
+const NOT_NOTED: &str = "Nothing was sent, because it could not be noted in Network activity. Check that you are allowed to open and change your settings file, then try again.";
+/// Finding the calendar server takes many requests in a row: one entry a server.
+pub(crate) const CALENDAR_SEARCH: &str = "Looked for your calendar server";
 
 /// Held from reading the log to saving it, so entries made together all stay.
 static LOG_LOCK: Mutex<()> = Mutex::new(());
@@ -20,7 +24,15 @@ static LOG_LOCK: Mutex<()> = Mutex::new(());
 fn save(dir: PathBuf, key: [u8; 32], entry: Value, now: i64) -> Result<(), String> {
     let _guard = lock(&LOG_LOCK);
     let map = crate::settings::load(&dir, &key);
-    let next = prepend(map.get("network-log").unwrap_or(&Value::Null), entry, now);
+    let repeat = (entry["why"] == CALENDAR_SEARCH).then(|| (entry["host"].clone(), entry["sent"].clone()));
+    let mut next = prepend(map.get("network-log").unwrap_or(&Value::Null), entry, now);
+    if let (Some((host, sent)), Value::Array(rows)) = (repeat, &mut next) {
+        let mut at = 0;
+        rows.retain(|r| {
+            at += 1;
+            at == 1 || !(r["why"] == CALENDAR_SEARCH && r["host"] == host && r["sent"] == sent && now - r["at"].as_i64().unwrap_or(0) < 60_000)
+        });
+    }
     crate::settings::set(&dir, &key, "network-log", Value::String(next.to_string()))
 }
 
@@ -40,6 +52,11 @@ pub fn host_of(url_or_host: &str) -> String {
             s.split(['/', '?', '#']).next().filter(|h| !h.is_empty()).unwrap_or(url_or_host).to_string()
         }
     }
+}
+
+fn on_this_computer(url_or_host: &str) -> bool {
+    let url = if url_or_host.contains("://") { url_or_host.to_string() } else { format!("https://{url_or_host}") };
+    url::Url::parse(&url).is_ok_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
 }
 
 /// The log with `entry` first (the setting may hold an array or its JSON text).
@@ -64,6 +81,19 @@ impl Core {
         let _ = tokio::task::spawn_blocking(move || save(dir, key, entry, now)).await;
     }
 
+    /// Before a request that carries words or a login: without its entry it is
+    /// refused. A server on this computer is used either way.
+    pub(crate) async fn note_first(&self, url_or_host: &str, why: &str, sent: &str) -> Result<(), RpcError> {
+        if on_this_computer(url_or_host) {
+            self.log_network(url_or_host, why, sent).await;
+            return Ok(());
+        }
+        self.record_network(url_or_host, why, sent).await.map_err(|e| {
+            eprintln!("ltcd: could not note a network request: {e}");
+            RpcError::failed(NOT_NOTED)
+        })
+    }
+
     /// Like [`Core::log_network`], for a connection that must not happen without
     /// its entry: an error means nothing was recorded or announced.
     pub(crate) async fn record_network(&self, url_or_host: &str, why: &str, sent: &str) -> Result<(), String> {
@@ -78,6 +108,16 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn which_servers_are_on_this_computer() {
+        for here in ["localhost", "localhost:8080/api", "http://127.0.0.1:1/v1", "https://[::1]:2"] {
+            assert!(on_this_computer(here), "{here}");
+        }
+        for away in ["cal.example", "http://localhost.example", "https://127.0.0.1@evil.example", "api.anthropic.com (via Claude Code)", ""] {
+            assert!(!on_this_computer(away), "{away}");
+        }
+    }
 
     #[test]
     fn hosts_and_retention() {

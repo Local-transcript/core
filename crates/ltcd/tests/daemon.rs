@@ -20,6 +20,11 @@ impl Drop for Daemon {
 
 #[allow(clippy::zombie_processes)] // Daemon::drop kills and waits
 async fn start() -> (Daemon, Client) {
+    start_with(&[]).await
+}
+
+#[allow(clippy::zombie_processes)] // Daemon::drop kills and waits
+async fn start_with(env: &[(&str, &str)]) -> (Daemon, Client) {
     let dir = tempfile::tempdir().unwrap();
     let socket = if cfg!(windows) {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -33,6 +38,7 @@ async fn start() -> (Daemon, Client) {
         .env("LTC_DATA_DIR", dir.path().join("data"))
         .env("LTC_MIRROR_DIR", dir.path().join("folders"))
         .env("LTC_MODELS_DIR", dir.path().join("models"))
+        .envs(env.iter().copied())
         .spawn()
         .unwrap();
     for _ in 0..100 {
@@ -197,4 +203,121 @@ async fn settings_get_with_state_says_when_a_save_would_be_refused() {
     // Only the backup: a save is still taken.
     assert_eq!(with_state().await.unwrap()["readable"], true);
     client.call("settings.set", json!({ "key": "x", "value": 1 })).await.unwrap();
+}
+
+/// Answers every request with an empty list; counts them.
+#[cfg(target_os = "linux")]
+fn server(address: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind((address, 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut request = [0; 65536];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]");
+        }
+    });
+    (url, hits)
+}
+
+/// Every call that sends words or a login to a server the person set up.
+#[cfg(target_os = "linux")]
+fn outgoing(a: &str) -> Vec<(&'static str, Value)> {
+    let calendar = json!({ "provider": "caldav", "serverUrl": format!("{a}/dav"), "username": "u", "password": "p", "calendarUrl": format!("{a}/dav/c") });
+    let gitlab = json!({ "url": a, "token": "t", "project": "a/b" });
+    let llm = json!({ "baseUrl": format!("{a}/v1"), "apiKey": "k", "model": "m" });
+    let request = |path: &str| json!({ "provider": "caldav", "endpoint": format!("{a}/{path}"), "username": "u", "password": "p", "contentType": "text/calendar", "body": "x", "method": "PUT" });
+    let draft = json!({ "title": "Follow-up", "startIso": "2026-10-05T09:00", "endIso": "2026-10-05T09:30", "description": "d", "location": "", "attendees": [] });
+    vec![
+        ("calendar.list", json!({ "start": 0, "end": 86_400_000, "config": calendar })),
+        ("calendar.createEvent", json!({ "meetingId": "m1", "draft": draft, "config": calendar })),
+        ("calendar.test", json!({ "request": request("test") })),
+        ("calendar.probe", json!({ "request": { "endpoint": format!("{a}/probe"), "method": "PROPFIND", "username": "u", "password": "p" } })),
+        ("calendar.send", json!({ "request": request("send") })),
+        ("gitlab.test", json!({ "config": gitlab })),
+        ("gitlab.projects", json!({ "config": gitlab })),
+        ("gitlab.groups", json!({ "config": gitlab })),
+        ("gitlab.people", json!({ "config": gitlab, "project": "a/b" })),
+        ("gitlab.members", json!({ "config": gitlab })),
+        ("gitlab.labels", json!({ "config": gitlab })),
+        ("gitlab.issueStates", json!({ "config": gitlab, "iids": [1] })),
+        ("gitlab.upload", json!({ "config": gitlab, "meetingId": "m1" })),
+        ("gitlab.issues", json!({ "config": gitlab, "meetingId": "m1" })),
+        ("summary.text", json!({ "title": "T", "transcript": "words", "config": llm })),
+        ("summary.run", json!({ "meetingId": "m1", "config": llm })),
+        ("summary.test", json!({ "config": llm })),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn nothing_leaves_without_its_network_activity_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering::SeqCst;
+    let (daemon, client) = start_with(&[("LTC_CALENDAR_ALLOWED_HOSTS", "127.0.0.2,127.0.0.1")]).await;
+    // Stored again before each round: creating issues marks the items done.
+    let meeting = || client.call("db.put", json!({ "store": "meetings", "value": { "id": "m1", "title": "Planning", "createdAt": 1, "startedAt": 1, "transcriptionStatus": "completed", "summary": { "text": "s", "actionItems": ["Ann: send the notes"] } } }));
+    meeting().await.unwrap();
+    client.call("db.put", json!({ "store": "segments", "value": { "id": "s1", "meetingId": "m1", "startMs": 0, "endMs": 1000, "text": "hello" } })).await.unwrap();
+    client.call("settings.set", json!({ "key": "appearance", "value": "#old" })).await.unwrap();
+    let entries = || async {
+        let log = client.call("settings.get", json!({ "key": "network-log" })).await.unwrap();
+        log.as_str().map_or(0, |s| serde_json::from_str::<Vec<Value>>(s).unwrap().len())
+    };
+    // 127.0.0.2 is not one of the names of "this computer".
+    let (away, hits) = server("127.0.0.2");
+    let mut missing = Vec::new();
+    for (method, params) in outgoing(&away) {
+        let (before, sent) = (entries().await, hits.load(SeqCst));
+        let answer = client.call(method, params).await;
+        if hits.load(SeqCst) > sent && entries().await == before {
+            missing.push(format!("{method}: sent with no entry ({answer:?})"));
+        }
+        assert!(hits.load(SeqCst) > sent, "{method} sent nothing: {answer:?}");
+    }
+    assert_eq!(missing, Vec::<String>::new());
+    // Looking for a server again soon after is the same entry, not one more.
+    let before = entries().await;
+    let (method, params) = outgoing(&away).into_iter().find(|(m, _)| *m == "calendar.probe").unwrap();
+    client.call(method, params).await.unwrap();
+    assert_eq!(entries().await, before);
+
+    let file = settings_file(&daemon.dir.path().join("data")).unwrap();
+    let folder = file.parent().unwrap().to_path_buf();
+    let mode = |path: &std::path::Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(&file, 0);
+    let root = std::fs::read(&file).is_ok();
+    mode(&file, 0o600);
+    if root {
+        return; // root reads and writes anything: nothing to show
+    }
+    let (here, local_hits) = server("127.0.0.1");
+    for (path, blocked, usual) in [(&file, 0, 0o600), (&folder, 0o500, 0o700)] {
+        meeting().await.unwrap();
+        mode(path, blocked);
+        let sent = hits.load(SeqCst);
+        let mut wrong = Vec::new();
+        for (method, params) in outgoing(&away) {
+            match client.call(method, params).await {
+                Err(e) if e.message.starts_with("Nothing was sent") && !e.message.contains('/') => {}
+                // The folder holds the meeting database too: some stop there.
+                Err(e) if blocked != 0 && e.message.starts_with("Database error") => {}
+                other => wrong.push(format!("{method}: {other:?}")),
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new(), "{}", path.display());
+        assert_eq!(hits.load(SeqCst), sent, "nothing may have left");
+        // A server on this computer is used as before.
+        for (method, params) in outgoing(&here) {
+            let sent = local_hits.load(SeqCst);
+            let answer = client.call(method, params).await;
+            let no_database = blocked != 0 && answer.as_ref().is_err_and(|e| e.message.starts_with("Database error"));
+            assert!(local_hits.load(SeqCst) > sent || no_database, "{method} sent nothing: {answer:?}");
+        }
+        mode(path, usual);
+    }
 }

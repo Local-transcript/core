@@ -544,9 +544,16 @@ impl Core {
         tokio::task::spawn_blocking(move || Client::new(config).map(|c| f(&c))).await.map_err(failed)?.map_err(failed)
     }
 
+    /// The entry before a request; one that cannot be made gets none.
+    async fn note_gitlab(&self, config: &GitlabConfig, why: &str, sent: &str) -> Result<(), RpcError> {
+        if let Some(p) = config.problem() {
+            return Err(failed(p));
+        }
+        self.note_first(&config.url, why, sent).await
+    }
+
     pub(crate) async fn gitlab(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, RpcError> {
         let config = self.gitlab_config(&params).await;
-        let host = config.url.clone();
         let text = |k: &str| params[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
         match method {
             "gitlab.config" => {
@@ -557,7 +564,7 @@ impl Core {
                 Ok(c)
             }
             "gitlab.test" => {
-                self.log_network(&host, "Tested the GitLab connection", "Access token").await;
+                self.note_gitlab(&config, "Tested the GitLab connection", "Access token").await?;
                 self.on_client(config, |c| c.test()).await?.map_err(failed)
             }
             "gitlab.upload" => {
@@ -570,7 +577,7 @@ impl Core {
                     "wikiSummary" => (format!("Posted the summary of \"{}\" to the wiki", title_of(&m)), "Summary only".into()),
                     _ => (format!("Posted the summary of \"{}\"", title_of(&m)), "Summary only".into()),
                 };
-                self.log_network(&host, &why, &sent).await;
+                self.note_gitlab(&config, &why, &sent).await?;
                 let (m2, w) = (m.clone(), what.clone());
                 let result = self.on_client(config, move |c| c.upload(&w, &m2, &segs)).await?.map_err(failed)?;
                 let field = match what.as_str() {
@@ -605,7 +612,7 @@ impl Core {
                 }
                 let n = wanted.len();
                 let s = if n == 1 { "" } else { "s" };
-                self.log_network(&host, &format!("Created {n} issue{s} in {} from \"{}\"", config.project, title_of(&m)), &format!("{n} title{s}, {n} quote{s}")).await;
+                self.note_gitlab(&config, &format!("Created {n} issue{s} in {} from \"{}\"", config.project, title_of(&m)), &format!("{n} title{s}, {n} quote{s}")).await?;
                 let overrides = params["overrides"].clone();
                 let m2 = m.clone();
                 let out = self.on_client(config, move |c| c.create_issues(&m2, &wanted, &overrides, &segs)).await?;
@@ -629,32 +636,32 @@ impl Core {
                 Ok(json!({ "created": created, "error": error }))
             }
             "gitlab.projects" => {
-                self.log_network(&host, "Listed GitLab projects", "Search text").await;
+                self.note_gitlab(&config, "Listed GitLab projects", "Search text").await?;
                 let (s, g) = (text("search"), params["groupId"].as_i64());
                 self.on_client(config, move |c| c.projects(s.as_deref(), g)).await?.map_err(failed)
             }
             "gitlab.groups" => {
-                self.log_network(&host, "Listed GitLab groups", "Search text").await;
+                self.note_gitlab(&config, "Listed GitLab groups", "Search text").await?;
                 let s = text("search");
                 self.on_client(config, move |c| c.groups(s.as_deref())).await?.map_err(failed)
             }
             "gitlab.people" => {
-                self.log_network(&host, "Loaded people from GitLab", "Project or group").await;
+                self.note_gitlab(&config, "Loaded people from GitLab", "Project or group").await?;
                 let (p, g) = (text("project"), params["groupId"].as_i64());
                 self.on_client(config, move |c| c.people(p.as_deref(), g)).await?.map_err(failed)
             }
             "gitlab.members" => {
-                self.log_network(&host, "Listed project members", "Project").await;
+                self.note_gitlab(&config, "Listed project members", "Project").await?;
                 let p = text("project");
                 self.on_client(config, move |c| c.members(p.as_deref())).await?.map_err(failed)
             }
             "gitlab.labels" => {
-                self.log_network(&host, "Listed project labels", "Project").await;
+                self.note_gitlab(&config, "Listed project labels", "Project").await?;
                 self.on_client(config, |c| c.labels()).await?.map_err(failed)
             }
             "gitlab.issueStates" => {
                 let iids: Vec<i64> = params["iids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
-                self.log_network(&host, "Refreshed issue status", &format!("{} issue numbers", iids.len())).await;
+                self.note_gitlab(&config, "Refreshed issue status", &format!("{} issue numbers", iids.len())).await?;
                 let p = text("project");
                 self.on_client(config, move |c| c.issue_states(&iids, p.as_deref())).await?.map_err(failed)
             }
