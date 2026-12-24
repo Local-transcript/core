@@ -197,6 +197,11 @@ impl Core {
             // The daemon owns the process; it handles core.shutdown before reaching here.
             "core.shutdown" | "events.subscribe" => Err(RpcError::failed(format!("{method} is handled by the daemon"))),
 
+            "settings.get" if params["withState"] == json!(true) && params.get("key").and_then(Value::as_str).is_none() => {
+                let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
+                let (values, readable) = blocking(move || Ok(crate::settings::load_with_state(&dir, &key))).await?;
+                ok(json!({ "values": values, "readable": readable, "message": (!readable).then_some(crate::settings::CANNOT_READ) }))
+            }
             "settings.get" => {
                 let all = self.engine_call("native_settings_load", json!({})).await?;
                 match params.get("key").and_then(Value::as_str) {

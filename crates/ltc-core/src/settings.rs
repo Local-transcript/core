@@ -82,6 +82,25 @@ pub fn try_load(user_dir: &Path, key: &[u8; 32]) -> std::io::Result<Map<String, 
     Ok(Map::new())
 }
 
+/// The values as [`load`] gives them and whether [`set`] would take a change,
+/// both from one read: false exactly when [`try_load`] is an error.
+pub fn load_with_state(user_dir: &Path, key: &[u8; 32]) -> (Map<String, Value>, bool) {
+    let path = path(user_dir);
+    let mut readable = true;
+    for file in [path.clone(), backup(&path)] {
+        match std::fs::read(file) {
+            Ok(bytes) => {
+                if let Some(map) = decrypt(key, &bytes) {
+                    return (map, readable);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => readable = false,
+        }
+    }
+    (Map::new(), readable)
+}
+
 /// The settings a change builds on, or the sentence that says why none may be
 /// saved now.
 pub fn current(user_dir: &Path, key: &[u8; 32]) -> Result<Map<String, Value>, String> {

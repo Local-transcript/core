@@ -47,7 +47,7 @@ pub static METHODS: &[Method] = &[
     m("core.shutdown", "Stop the core. With whenIdle it refuses while recording or transcribing.", &[o("whenIdle", "boolean", "refuse while busy (default true)")], "null"),
     m("events.subscribe", "Turn this connection into an event stream (see `events`).", &[o("types", "array", "only these event types (prefixes like `meeting.` match a group)")], "null, then events"),
     // --- settings -----------------------------------------------------------
-    m("settings.get", "Every stored setting, or one.", &[o("key", "string", "one setting")], "object | value"),
+    m("settings.get", "Every stored setting, or one.", &[o("key", "string", "one setting"), o("withState", "boolean", "without key: {values, readable, message}, readable false while a save would be refused")], "object | value"),
     m("settings.set", "Store one setting; null deletes it.", &[p("key", "string", "setting name"), p("value", "any", "JSON value; null = delete")], "null"),
     // --- meetings -----------------------------------------------------------
     m("meetings.list", "Meetings, newest first.", &[o("limit", "integer", "at most this many"), o("query", "string", "title contains (case-insensitive)")], "Meeting[]"),

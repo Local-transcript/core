@@ -151,3 +151,50 @@ fn base64_of(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// The settings file of the daemon's only user.
+#[cfg(unix)]
+fn settings_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let path = e.path();
+        if path.is_dir() {
+            settings_file(&path)
+        } else {
+            (e.file_name() == "settings.enc").then_some(path)
+        }
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settings_get_with_state_says_when_a_save_would_be_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (daemon, client) = start().await;
+    for colour in ["#old", "#new"] {
+        client.call("settings.set", json!({ "key": "appearance", "value": colour })).await.unwrap();
+    }
+    let with_state = || client.call("settings.get", json!({ "withState": true }));
+    let state = with_state().await.unwrap();
+    assert_eq!(state, json!({ "values": { "appearance": "#new" }, "readable": true, "message": null }));
+    // Without it, and for one key, the answer is as before.
+    assert_eq!(client.call("settings.get", json!({})).await.unwrap(), json!({ "appearance": "#new" }));
+    assert_eq!(client.call("settings.get", json!({ "withState": false })).await.unwrap(), json!({ "appearance": "#new" }));
+    assert_eq!(client.call("settings.get", json!({ "key": "appearance", "withState": true })).await.unwrap(), "#new");
+
+    let file = settings_file(&daemon.dir.path().join("data")).unwrap();
+    let backup = file.with_extension("enc.bak");
+    let mode = |path: &std::path::Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(&file, 0);
+    if std::fs::read(&file).is_ok() {
+        return; // root reads anything: nothing to show
+    }
+    let state = with_state().await.unwrap();
+    let refused = client.call("settings.set", json!({ "key": "x", "value": 1 })).await.unwrap_err();
+    assert_eq!(state, json!({ "values": { "appearance": "#old" }, "readable": false, "message": refused.message }));
+    mode(&backup, 0);
+    assert_eq!(with_state().await.unwrap()["values"], json!({}));
+    mode(&file, 0o600);
+    // Only the backup: a save is still taken.
+    assert_eq!(with_state().await.unwrap()["readable"], true);
+    client.call("settings.set", json!({ "key": "x", "value": 1 })).await.unwrap();
+}
