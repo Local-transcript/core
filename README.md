@@ -81,6 +81,65 @@ Override with `LTC_DATA_DIR`, `LTC_MODELS_DIR`, `LTC_SOCKET`, `WHISPER_CLI_PATH`
 Nothing leaves the computer unless you set it up: model downloads (Hugging Face)
 and the calendar server you configure. No telemetry, no accounts.
 
+**Agent chat** (`agent.*`) is off until you connect your own Claude Code
+(`ltc agent connect`). Then each message you send goes to Anthropic through your
+own Claude account, and only when you send one. The core gives the agent the
+chat and a built-in instruction text; it has no tools of its own and cannot read
+your meetings. An app that can show it may also offer one group of actions, the
+look: once you allow it (`agent.setSwitch`), the agent can read the look, change
+it, use a ready-made or saved one and save it under a new name. Then the current
+look and the names of your saved looks go to Anthropic too, when it asks for
+them. Each change is a line in the chat with Undo. Without that app, such as with
+`ltc`, the reply is text only. Claude Code adds basic details to each request, such as the chat
+folder's full path (it normally contains your computer user name), the system
+version, the date, a device id and a note identifying your account. If a company
+manages Claude Code, its rules still apply and it can see messages. A proxy that
+your traffic goes through (for example a company one) can also read them. Signing in
+with an API key, another server or a cloud provider is not supported: Claude Code
+only gets a short list of environment variables (home, path, temporary files,
+language, proxy, certificates, the Windows system ones and `CLAUDE_CONFIG_DIR`).
+Each message is noted in the network log (time and destination, not the text); if
+it cannot be noted, it is not sent. Chats are stored on this computer;
+`ltc agent delete` removes one, and Claude Code's own copy of it where possible.
+
+**When chat is refused.** Claude Code applies an `env` block (a list of settings
+it reads as environment variables) from some of its own files to every run, past
+all the restrictions above: it could add web search or send your messages to
+another server. While such a block is there and not empty, `agent connect` and
+sending are refused, and the message names the file. The same happens when one
+of the files cannot be read or understood. The files are `~/.claude.json`,
+`.claude/.config.json` and their `CLAUDE_CONFIG_DIR` versions (yours to edit),
+and the company rules: `managed-settings.json` and `managed-settings.d/*.json`
+in `/etc/claude-code` (macOS `/Library/Application Support/ClaudeCode`, Windows
+`C:\Program Files\ClaudeCode`), and the stored copies `remote-settings.json` and
+`state/hybrid-settings.json` in Claude Code's folder (for whoever manages those
+rules). Company rules are also refused when they name a helper program
+(`policyHelper` or `policyHelpers`), which could supply such a block; the core
+never runs or reads it. Only these keys are checked, and nothing inside them is
+shown or logged. There is no way to continue anyway. Company rules that a server
+sends while Claude Code is starting, or that sit in the Windows registry or a
+macOS management profile, cannot be checked, and neither can a block written in
+the moment between the check and the start. A reply that uses anything besides
+text is stopped and marked as failed.
+
+**More than one Claude account (Omarchy).** When Omarchy's switcher
+(`omarchy-agent-account-home`) is on the core's `PATH`, the core asks it which
+account is active, checks that account's folder and starts Claude Code with
+exactly that one. This holds whatever `claude` is: Omarchy's launcher, the real
+program, your own script or `CLAUDE_BIN`. From Omarchy's account list it uses
+only the name of the active account. If the switcher gives no usable answer,
+chat is refused. A `CLAUDE_CONFIG_DIR` that you set yourself wins over the
+switcher. A script of yours that itself sets another folder or another server
+is your own program, and the core cannot see that.
+
+A chat belongs to the account it was started with. Sending in it while another
+account is active is refused; switch back, or start a new chat. Deleting it
+removes Claude Code's copy from that account's folder. Chats made before this
+was added count as the main folder's (or your `CLAUDE_CONFIG_DIR`'s). Accounts
+are told apart by folder or by their name in Omarchy's switcher, not by who is
+signed in: signing in as someone else in the same folder, or giving a new
+account the name of a removed one, is not noticed.
+
 ## Layout
 
 | Crate | Role |

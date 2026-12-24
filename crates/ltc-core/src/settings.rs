@@ -62,6 +62,24 @@ pub fn load(user_dir: &Path, key: &[u8; 32]) -> Map<String, Value> {
     read_file(&path, key).or_else(|| read_file(&backup(&path), key)).unwrap_or_default()
 }
 
+/// [`load`] for a step that happens once: an error while a file cannot be read,
+/// so that neither the backup nor "nothing" passes for the settings.
+pub fn try_load(user_dir: &Path, key: &[u8; 32]) -> std::io::Result<Map<String, Value>> {
+    let path = path(user_dir);
+    for file in [path.clone(), backup(&path)] {
+        match std::fs::read(file) {
+            Ok(bytes) => {
+                if let Some(map) = decrypt(key, &bytes) {
+                    return Ok(map);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Map::new())
+}
+
 fn store(user_dir: &Path, key: &[u8; 32], map: &Map<String, Value>) -> Result<(), String> {
     let path = path(user_dir);
     let bytes = encrypt(key, map)?;

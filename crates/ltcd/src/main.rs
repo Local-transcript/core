@@ -14,6 +14,9 @@ use tokio::sync::{mpsc, Notify};
 
 mod listener;
 
+/// The answer to `core.shutdown {whenIdle}` while busy. Clients look for "busy".
+const SHUTDOWN_REFUSED: &str = "The core is busy (transcribing or downloading); try again when it is idle.";
+
 fn log(message: impl AsRef<str>) {
     eprintln!("ltcd: {}", message.as_ref());
 }
@@ -48,11 +51,13 @@ async fn run() -> Result<(), String> {
     let listener = listener::Listener::bind(&socket).await?;
     log(format!("{} listening on {} (data: {})", ltc_core::core::VERSION, socket.display(), core.data_dir().display()));
 
+    // `notify_one` keeps the signal until the loop below waits again;
+    // `notify_waiters` would lose one that arrives between two waits.
     let shutdown = Arc::new(Notify::new());
     let stop = shutdown.clone();
     tokio::spawn(async move {
         wait_for_signal().await;
-        stop.notify_waiters();
+        stop.notify_one();
     });
 
     loop {
@@ -69,6 +74,8 @@ async fn run() -> Result<(), String> {
     }
     // A running recording is saved, never lost, when the core stops.
     core.finish_recording().await;
+    // A running agent reply ends with the core and is kept as stopped.
+    core.agent_shutdown().await;
     // Never leave `pactl subscribe` or the keep-awake helper behind.
     core.host_shutdown();
     core.emit("core.stopping", json!({}));
@@ -157,10 +164,10 @@ where
             "core.shutdown" => {
                 let when_idle = params.get("whenIdle").and_then(Value::as_bool).unwrap_or(true);
                 if when_idle && core.is_busy() {
-                    let _ = tx.send(Frame::error(id, &RpcError::new(codes::BUSY, "The core is busy (transcribing or downloading); try again when it is idle."))).await;
+                    let _ = tx.send(Frame::error(id, &RpcError::new(codes::BUSY, SHUTDOWN_REFUSED))).await;
                 } else {
                     let _ = tx.send(Frame::result(id, Value::Null)).await;
-                    shutdown.notify_waiters();
+                    shutdown.notify_one();
                 }
             }
             _ => {
@@ -178,4 +185,12 @@ where
     }
     drop(tx);
     let _ = writer.await;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_refused_shutdown_says_busy() {
+        assert!(super::SHUTDOWN_REFUSED.contains("busy"));
+    }
 }

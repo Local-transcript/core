@@ -202,6 +202,30 @@ pub static METHODS: &[Method] = &[
         &[o("dryRun", "boolean", "only list the meetings it would touch")],
         "{meetingIds}",
     ),
+    // --- agent chat (the user's own AI agent; no meetings, no tools) ---------
+    m("agent.status", "The agents found on this computer and which one is connected. Sends nothing.", &[], "{connected: agentId | null, agents: [{id, name, found, version, usable, problem: null | not-found | too-old | error, help, helpUrl, destination, notice}], actions: [group], switches: {look: true | false | null (not yet allowed)}}"),
+    m("agent.connect", "Connect an agent (off by default). Messages sent afterwards go where its `notice` says.", &[o("agent", "string", "agent id (default claude-code)")], "as agent.status"),
+    m("agent.disconnect", "Disconnect the agent: a running reply stops, the chats stay.", &[], "as agent.status"),
+    m("agent.chats", "Chats with the agent, newest first.", &[], "[{id, title, createdAt, updatedAt, running}]"),
+    m("agent.chat", "One chat, with the reply text received so far.", &[p("chatId", "string", "chat id")], "{id, title, createdAt, updatedAt, running, messages: [{id, role: user | agent, text, at, state: streaming | done | stopped | failed, error, actions?: [Action]}]} with Action = {id, at, group: look, name: set | use | save | get | list | unavailable, status: done | refused | off | failed | undone, text, undoable, change?}"),
+    m(
+        "agent.send",
+        "Send a message to the connected agent (logged as `network.request`, without the text). Answers at once; the reply arrives in `agent.delta` events and `agent.chat`. One reply at a time.",
+        &[p("text", "string", "the message"), o("chatId", "string", "continue this chat (none = a new chat)"), o("can", "array", "action groups this app can show, e.g. [\"look\"]; without it the reply is text only")],
+        "{chatId, messageId, replyId}",
+    ),
+    m("agent.setSwitch", "Allow or forbid a group of actions. The first `on` also records that the notice for it was accepted.", &[p("group", "string", "look"), p("on", "boolean", "allow")], "as agent.status"),
+    m("agent.stop", "Stop a chat's running reply.", &[p("chatId", "string", "chat id")], "{stopped}"),
+    m("agent.delete", "Delete a chat, and the agent's own copy of it if it can.", &[p("chatId", "string", "chat id")], "{deleted, agentCopyDeleted, note}"),
+    // --- the look of the app (data only; one check, one history) -------------
+    m("look.get", "The look in use. `rev` only goes up. `name`/`id` when it is a ready-made or saved look; `fallback` when a newer version's look cannot be shown and the standard one is. `unread` (true) while the stored look, or the older settings it comes from, cannot be read: `look` is then the standard one, nothing is stored and changes are refused.", &[], "{look: Look, name?, id?, rev, fallback?, unread?}"),
+    m("look.set", "Change the look. `changes` is shaped like a look ({corners, colors: {page}, shadow: {depth}, fonts: {text}, base, …}); all or nothing. Refused when a value is out of range or text would be hard to read.", &[p("changes", "object", "the fields to change"), o("partial", "boolean", "keep the other fields (default true); false: the others become standard")], "{look, rev, changed: [dark|light|colours|corners|frames|shadow|spacing|capitals|dots|motion|fonts]}"),
+    m("look.undo", "Back to the look before the newest change (20 kept).", &[o("change", "integer", "refuse unless this is still the newest change (an action's `change`)")], "{look, name?, id?, rev}"),
+    m("look.list", "The ready-made looks (standard first) and your own.", &[], "[{id, name, readyMade, look: Look}]"),
+    m("look.use", "Use a ready-made or saved look (`standard` = the original).", &[p("id", "string", "from look.list")], "{look, name, id, rev, changed}"),
+    m("look.save", "Save the look in use under a name (at most 50).", &[p("name", "string", "1 to 40 characters"), o("replace", "boolean", "overwrite your own look of that name")], "{id, name, rev}"),
+    m("look.rename", "Rename one of your looks.", &[p("id", "string", "look id"), p("name", "string", "new name")], "{id, name, rev}"),
+    m("look.delete", "Delete one of your looks; the screen stays as it is.", &[p("id", "string", "look id")], "{rev}"),
     // --- migration from the desktop app -------------------------------------
     m("migrate.scan", "What the desktop app (io.localtranscribe.app) left that the core can import: native recordings, settings.", &[], "{found, dataDir, configDir, recordings, settingsKeys, importedAt}"),
     m(
@@ -265,9 +289,14 @@ pub static METHODS: &[Method] = &[
 
 /// Events a subscriber can receive. Each has `type` plus the fields listed.
 pub static EVENTS: &[(&str, &str)] = &[
+    ("agent.action", "{chatId, messageId, action}: a line was added or changed (also when `undoable` changes)"),
+    ("agent.changed", "{chatId, change: created|updated|deleted}"),
+    ("agent.delta", "{chatId, messageId, text, offset}: a piece of a reply; offset = where it starts in that message's text, in UTF-16 code units (JavaScript string indexes)"),
+    ("agent.state", "the agent.status result, after connect, disconnect and setSwitch"),
     ("network.request", "{at, host, why, sent}: the core went online for something the user asked (also kept in setting `network-log`)"),
     ("core.started", "{version}: sent first on every subscription"),
     ("core.stopping", "{}: the core is shutting down"),
+    ("look.changed", "{rev}: the look, or the list of saved looks, changed (read look.get)"),
     ("meeting.changed", "{id, change: created|updated|deleted|transcript}"),
     ("settings.changed", "{key}"),
     ("model.download", "{name, received, total, done}"),

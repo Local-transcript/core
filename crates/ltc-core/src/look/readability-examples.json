@@ -1,0 +1,80 @@
+[
+ {
+  "text": "#ffffff",
+  "on": "#ffff00",
+  "shown": "1.07",
+  "ok": false
+ },
+ {
+  "text": "#000000",
+  "on": "#ffff00",
+  "shown": "19.55",
+  "ok": true
+ },
+ {
+  "text": "#777777",
+  "on": "#ffffff",
+  "shown": "4.47",
+  "ok": false
+ },
+ {
+  "text": "#767676",
+  "on": "#ffffff",
+  "shown": "4.54",
+  "ok": true
+ },
+ {
+  "text": "#f6b060",
+  "on": "#065940",
+  "shown": "4.49",
+  "ok": false
+ },
+ {
+  "text": "#0d1184",
+  "on": "#bb8255",
+  "shown": "4.50",
+  "ok": true
+ },
+ {
+  "text": "#ffffff",
+  "on": "#0a3d62",
+  "shown": "11.30",
+  "ok": true
+ },
+ {
+  "text": "#ffffff",
+  "on": "#f28c28",
+  "shown": "2.45",
+  "ok": false
+ },
+ {
+  "text": "#10202c",
+  "on": "#f28c28",
+  "shown": "6.76",
+  "ok": true
+ },
+ {
+  "text": "#000000",
+  "on": "#f48ca8",
+  "shown": "9.16",
+  "ok": true
+ },
+ {
+  "text": "#c2185b",
+  "on": "#f48ca8",
+  "shown": "2.56",
+  "ok": false
+ },
+ {
+  "text": "#8a8790",
+  "on": "#ffffff",
+  "shown": "3.53",
+  "ok": false
+ },
+ {
+  "text": "#000000",
+  "on": "#d6336c",
+  "shown": "4.54",
+  "ok": true
+ }
+]
