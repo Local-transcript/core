@@ -19,6 +19,8 @@ const MAGIC: &[u8; 4] = b"LTS1";
 /// Serializes writers (the file is tiny; one lock for all users is plenty).
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+pub(crate) const CANNOT_READ: &str = "Your settings file cannot be read, so nothing was saved. Check that you are allowed to open it, then try again.";
+
 pub fn path(user_dir: &Path) -> PathBuf {
     user_dir.join(FILE_NAME)
 }
@@ -80,6 +82,15 @@ pub fn try_load(user_dir: &Path, key: &[u8; 32]) -> std::io::Result<Map<String, 
     Ok(Map::new())
 }
 
+/// The settings a change builds on, or the sentence that says why none may be
+/// saved now.
+pub fn current(user_dir: &Path, key: &[u8; 32]) -> Result<Map<String, Value>, String> {
+    try_load(user_dir, key).map_err(|e| {
+        eprintln!("ltcd: could not read the settings: {e}");
+        CANNOT_READ.to_string()
+    })
+}
+
 fn store(user_dir: &Path, key: &[u8; 32], map: &Map<String, Value>) -> Result<(), String> {
     let path = path(user_dir);
     let bytes = encrypt(key, map)?;
@@ -100,10 +111,78 @@ pub fn set(user_dir: &Path, key: &[u8; 32], name: &str, value: Value) -> Result<
         return Err("Invalid settings key".into());
     }
     let _guard = lock(&WRITE_LOCK);
-    let mut map = load(user_dir, key);
+    // Not `load`: its fallback would write the backup, or nothing, over a file
+    // that only cannot be read for now.
+    let mut map = current(user_dir, key)?;
     if map.get(name) == Some(&value) {
         return Ok(());
     }
     map.insert(name.to_string(), value);
     store(user_dir, key, &map)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    const KEY: [u8; 32] = [7; 32];
+
+    fn mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn colour(dir: &Path, colour: &str) {
+        set(dir, &KEY, "appearance", json!(colour)).unwrap();
+    }
+
+    /// Saving while `blocked` cannot be read is refused and changes no file;
+    /// once it can be read again, saving keeps the old settings.
+    fn refused_until_readable(dir: &Path, blocked: &[PathBuf], files: &[PathBuf]) {
+        let before: Vec<_> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+        blocked.iter().for_each(|p| mode(p, 0));
+        let refused = set(dir, &KEY, "x", json!(1));
+        blocked.iter().for_each(|p| mode(p, if p.is_dir() { 0o700 } else { 0o600 }));
+        assert_eq!(refused, Err(CANNOT_READ.to_string()));
+        for (file, bytes) in files.iter().zip(before) {
+            assert_eq!(std::fs::read(file).unwrap(), bytes, "{}", file.display());
+        }
+        assert!(!path(dir).with_extension("enc.unreadable").exists());
+        set(dir, &KEY, "x", json!(1)).unwrap();
+        assert_eq!(load(dir, &KEY)["appearance"], json!("#ffd000"));
+    }
+
+    #[test]
+    fn nothing_is_saved_while_the_settings_cannot_be_read() {
+        // Running as root reads anything: nothing to show then.
+        let probe = tempfile::NamedTempFile::new().unwrap();
+        mode(probe.path(), 0);
+        if std::fs::read(probe.path()).is_ok() {
+            return;
+        }
+        // The file alone, the file and its backup, the whole data folder.
+        for case in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            colour(dir.path(), "#ffd000");
+            set(dir.path(), &KEY, "y", json!(2)).unwrap();
+            let file = path(dir.path());
+            let files = [file.clone(), backup(&file)];
+            let blocked = [vec![file.clone()], files.to_vec(), vec![dir.path().to_path_buf()]];
+            refused_until_readable(dir.path(), &blocked[case], &files);
+        }
+        // A damaged file with a backup that cannot be read.
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path());
+        std::fs::write(backup(&file), encrypt(&KEY, &Map::from_iter([("appearance".into(), json!("#ffd000"))])).unwrap()).unwrap();
+        std::fs::write(&file, b"damaged").unwrap();
+        let bak = backup(&file);
+        mode(&bak, 0);
+        let refused = set(dir.path(), &KEY, "x", json!(1));
+        mode(&bak, 0o600);
+        assert_eq!(refused, Err(CANNOT_READ.to_string()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"damaged");
+        set(dir.path(), &KEY, "x", json!(1)).unwrap();
+        assert_eq!(load(dir.path(), &KEY)["appearance"], json!("#ffd000"));
+    }
 }

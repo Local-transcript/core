@@ -472,7 +472,7 @@ impl Core {
         blocking(move || {
             crate::settings::set(&dir, &key, LOOK_SWITCH, value).map_err(|e| {
                 eprintln!("ltcd: {e}");
-                SWITCH_NOT_SAVED.into()
+                if e == crate::settings::CANNOT_READ { e } else { SWITCH_NOT_SAVED.into() }
             })
         })
         .await?;

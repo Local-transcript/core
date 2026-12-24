@@ -305,6 +305,12 @@ impl Core {
                 if new.starts_with(&old) && new != old {
                     return Err(failed("The new folder cannot be inside the current one.".into()));
                 }
+                // Before any file moves: the new folder must be one that can be saved.
+                let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
+                tokio::task::spawn_blocking(move || crate::settings::current(&dir, &key))
+                    .await
+                    .map_err(|e| failed(e.to_string()))?
+                    .map_err(failed)?;
                 let move_files = params["moveFiles"] == true;
                 let (n2, o2) = (new.clone(), old.clone());
                 tokio::task::spawn_blocking(move || -> Result<(), String> {
