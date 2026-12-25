@@ -11,6 +11,7 @@ use ltc_protocol::{RpcError, PROTOCOL_VERSION};
 use serde_json::{json, Map, Value};
 use tokio::sync::broadcast;
 
+use crate::recording::refuse_while_recording;
 use crate::{db, dispatch, recordings, Body, CommandError, Engine, EngineConfig, Reply, UserCtx};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -292,6 +293,7 @@ impl Core {
             }
             "meetings.delete" => {
                 let id = str_param(&params, "id")?;
+                refuse_while_recording(&id)?;
                 // Stop work on it first, then remove audio and records: no orphans.
                 crate::asr::cancel(&self.engine, &self.ctx.user_id);
                 let dir = self.ctx.user_dir.clone();
@@ -388,6 +390,9 @@ impl Core {
                 let Some(command) = engine_command(method) else {
                     return Err(RpcError::new(ltc_protocol::codes::METHOD_NOT_FOUND, format!("{method} is not implemented yet")));
                 };
+                if let Some(id) = deleted_meeting_of(method, &params) {
+                    refuse_while_recording(&id)?;
+                }
                 let changes_meeting = method.starts_with("db.") && !matches!(method, "db.get" | "db.getAll" | "db.getByIndex");
                 let meeting = meeting_of(method, &params);
                 let v = self.engine_call(command, params).await?;
@@ -482,6 +487,17 @@ fn meeting_of(method: &str, params: &Value) -> Option<String> {
         "db.deleteMeeting" => s(&params["id"]),
         _ if params["store"] == "meetings" => s(&params["key"]).or_else(|| s(&params["value"]["id"])),
         _ if params["store"] == "segments" => s(&params["value"]["meetingId"]),
+        _ => None,
+    }
+}
+
+/// The meeting a call would delete or strip of its audio, if it is one of those calls.
+fn deleted_meeting_of(method: &str, params: &Value) -> Option<String> {
+    let s = |v: &Value| v.as_str().map(str::to_string);
+    match method {
+        "db.deleteMeeting" => s(&params["id"]),
+        "recordings.delete" => s(&params["meetingId"]),
+        "db.delete" if params["store"] == "meetings" => s(&params["key"]),
         _ => None,
     }
 }

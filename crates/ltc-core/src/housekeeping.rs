@@ -61,7 +61,8 @@ impl Core {
         let now = crate::recording::now_ms();
         let removed = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
             let mut conn = db::open(&dir)?;
-            let due = due_for_removal(&db::get_all(&conn, "meetings")?, &rule, now, active.as_deref());
+            let mut due = due_for_removal(&db::get_all(&conn, "meetings")?, &rule, now, active.as_deref());
+            due.retain(|id| !crate::recording::recording_now(id)); // same guard as meetings.delete
             if dry_run {
                 return Ok(due);
             }

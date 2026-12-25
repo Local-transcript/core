@@ -41,6 +41,8 @@ pub mod codes {
     pub const FAILED: i64 = 1;
     /// Refused because the core is busy (recording, transcribing).
     pub const BUSY: i64 = 2;
+    /// Refused because the meeting is still being recorded; stop it first.
+    pub const RECORDING_ACTIVE: i64 = 3;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

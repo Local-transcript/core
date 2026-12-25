@@ -40,6 +40,25 @@ fn default_title(ms: u64) -> String {
     }
 }
 
+/// Is `id` the meeting the recorder is working on (recording, paused, or in an
+/// error that the user can still stop)?
+pub(crate) fn recording_now(id: &str) -> bool {
+    #[cfg(test)]
+    if crate::util::lock(&tests::PRETEND_RECORDING).iter().any(|m| m == id) {
+        return true;
+    }
+    recorder::status(false).meeting_id.as_deref() == Some(id)
+}
+
+/// Refuse to delete a meeting, or its audio, while it is being recorded: the
+/// recording would go on into a folder that belongs to no meeting.
+pub(crate) fn refuse_while_recording(id: &str) -> Result<(), RpcError> {
+    if recording_now(id) {
+        return Err(RpcError::new(ltc_protocol::codes::RECORDING_ACTIVE, "This meeting is still recording. Stop it first."));
+    }
+    Ok(())
+}
+
 fn failed(e: impl Into<String>) -> RpcError {
     RpcError::failed(e)
 }
@@ -329,6 +348,10 @@ async fn off<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Re
 mod tests {
     use super::*;
 
+    /// Stands in for the recorder's meeting: tests have no sound devices.
+    /// Each test uses its own meeting id, so they do not disturb each other.
+    pub(super) static PRETEND_RECORDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
     /// A core with the meeting `m1` being recorded with live text (nothing said).
     fn recording_live(root: &std::path::Path) -> Arc<Core> {
         let core = Core::open(crate::core::CoreConfig {
@@ -390,6 +413,67 @@ mod tests {
         assert!(core.close_recording("m1".into(), failing).await.is_err());
         live_ended(&core).await;
         assert_eq!(status_of_m1(root.path()), "not_started");
+    }
+
+    async fn call_code(core: &Arc<Core>, method: &str, params: Value) -> Option<i64> {
+        core.call(method, params, None).await.err().map(|e| e.code)
+    }
+
+    /// A finished-looking meeting `id` with one audio chunk, in `root`'s data folder.
+    fn meeting_with_audio(core: &Arc<Core>, id: &str) -> std::path::PathBuf {
+        let dir = core.data_dir().to_path_buf();
+        db::put(&mut db::open(&dir).unwrap(), "meetings", &json!({ "id": id, "title": "t", "createdAt": 1 })).unwrap();
+        let chunks = recordings::root(&dir).join(id);
+        std::fs::create_dir_all(&chunks).unwrap();
+        std::fs::write(chunks.join("000000.ogg"), b"OggS").unwrap();
+        chunks
+    }
+
+    #[tokio::test]
+    async fn a_meeting_that_is_recording_cannot_be_deleted_by_any_path() {
+        let root = tempfile::tempdir().unwrap();
+        let core = recording_live(root.path());
+        let id = "rec-guard-1";
+        let chunks = meeting_with_audio(&core, id);
+        let other_chunks = meeting_with_audio(&core, "rec-guard-other");
+        crate::util::lock(&PRETEND_RECORDING).push(id.into());
+        let message = "This meeting is still recording. Stop it first.";
+        for (method, params) in [
+            ("meetings.delete", json!({ "id": id })),
+            ("db.deleteMeeting", json!({ "id": id })),
+            ("db.delete", json!({ "store": "meetings", "key": id })),
+            ("recordings.delete", json!({ "meetingId": id })),
+        ] {
+            let e = core.call(method, params, None).await.unwrap_err();
+            assert_eq!(e.code, ltc_protocol::codes::RECORDING_ACTIVE, "{method}");
+            assert_eq!(e.message, message, "{method}");
+        }
+        let conn = db::open(core.data_dir()).unwrap();
+        assert!(!db::get(&conn, "meetings", id).unwrap().is_null(), "the meeting is intact");
+        assert!(chunks.join("000000.ogg").exists(), "the audio is intact");
+        // Another meeting is not affected by the guard.
+        core.call("meetings.delete", json!({ "id": "rec-guard-other" }), None).await.unwrap();
+        assert!(!other_chunks.exists());
+        // After Stop the same call works.
+        crate::util::lock(&PRETEND_RECORDING).retain(|m| m != id);
+        assert_eq!(call_code(&core, "meetings.delete", json!({ "id": id })).await, None);
+        assert!(!chunks.exists());
+        assert!(db::get(&db::open(core.data_dir()).unwrap(), "meetings", id).unwrap().is_null());
+    }
+
+    #[tokio::test]
+    async fn the_keep_audio_rule_leaves_the_meeting_that_is_recording() {
+        let root = tempfile::tempdir().unwrap();
+        let core = recording_live(root.path());
+        let id = "rec-guard-2";
+        let chunks = meeting_with_audio(&core, id);
+        db::patch(&mut db::open(core.data_dir()).unwrap(), "meetings", id, serde_json::from_value(json!({ "createdAt": 1, "transcriptionStatus": "completed" })).unwrap()).unwrap();
+        core.call("settings.set", json!({ "key": "keep-audio", "value": "30d" }), None).await.unwrap();
+        crate::util::lock(&PRETEND_RECORDING).push(id.into());
+        assert!(core.apply_retention(false).await.unwrap().is_empty(), "nothing is removed while it records");
+        assert!(chunks.join("000000.ogg").exists());
+        crate::util::lock(&PRETEND_RECORDING).retain(|m| m != id);
+        assert_eq!(core.apply_retention(false).await.unwrap(), vec![id.to_string()]);
     }
 
     #[test]
