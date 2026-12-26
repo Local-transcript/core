@@ -86,7 +86,7 @@ pub struct Core {
 }
 
 /// Methods that make the core "busy" (shutdown { whenIdle } refuses).
-const LONG_METHODS: &[&str] = &["asr.transcribe", "live.transcribe", "diarize.run", "models.download"];
+pub(crate) const LONG_METHODS: &[&str] = &["asr.transcribe", "live.transcribe", "diarize.run", "models.download", "notes.enhance"];
 
 impl Core {
     pub fn open(config: CoreConfig) -> Result<Arc<Self>, String> {

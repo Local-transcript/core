@@ -45,6 +45,8 @@ pub mod codes {
     pub const RECORDING_ACTIVE: i64 = 3;
     /// `notes.save` was based on an older version; the error's `data` holds `{text, version}`.
     pub const NOTES_CONFLICT: i64 = 4;
+    /// `notes.enhance`: the AI reply could not be used, so nothing was added.
+    pub const NOTES_CHANGED: i64 = 5;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

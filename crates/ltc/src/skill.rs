@@ -24,6 +24,17 @@ same API: anything the app can do, you can do here.
   returns at once (`ltc events --type job.` to follow). Runs are queued.
 - Default model/language: settings `transcription.model` / `transcription.language`.
 - `ltc notes get <id>` / `ltc notes save <id> --text T` (or `--file`, or standard input): the owner's own notes of a meeting; a save is refused (exit 1) when the notes changed since `--base`.
+- `ltc api notes.enhance --meetingId <id>`: Fill in notes. The AI assistant of `llm-config` adds
+  points the notes miss, each after one of the owner's own lines (those never change). It sends
+  the notes and the full transcript to that endpoint and is logged like `ltc summarize`; ask
+  before sending. Exit 1 with code 4 when the notes changed meanwhile, code 5 when the reply
+  could not be used (nothing saved). `ltc api notes.setBlock --meetingId <id> --index N --removed
+  true --createdAt T` removes or restores one AI point (`T` is `enhanced.createdAt`).
+- Obsidian (setting `obsidian-config` `{enabled, vaultDir, subfolder}`, off by default):
+  `ltc obsidian set-vault --path DIR` picks an existing vault folder (never created);
+  `ltc obsidian write --meeting-id <id>` writes the meeting's note now. Notes are written
+  automatically after Stop/transcription and after notes change (event `obsidian.written`). A
+  note edited by hand is never overwritten: the new text goes to `<name> (app copy).md`.
 - `ltc summarize <id>`: TL;DR, key points, action items with the AI assistant in
   setting `llm-config` (`{preset: ollama|openai|openwebui|anthropic|custom|opencode|claude,
   baseUrl, completionsPath, apiKey, model, extract?, language?, instructions?}`). It sends

@@ -180,6 +180,71 @@ pub fn save_notes(conn: &mut Connection, meeting_id: &str, text: &str, base_vers
     Ok(NotesSaved::Saved { version: version + 1, updated_at: now })
 }
 
+/// What a write of the AI part of the notes (`notes.enhanced`) did.
+#[derive(Debug, PartialEq)]
+pub enum EnhancedSaved {
+    /// The new `enhanced` and the unchanged notes version.
+    Saved { enhanced: Value, version: i64, text: String },
+    Deleted,
+    /// The notes version moved (enhance) or `createdAt` differs (setBlock).
+    Conflict { text: String, version: i64 },
+    /// `setBlock`: index out of range or an owner line.
+    BadBlock(String),
+}
+
+fn notes_of(meeting: &Value) -> Value {
+    meeting.get("notes").cloned().filter(Value::is_object).unwrap_or_else(|| serde_json::json!({ "text": "", "version": 0, "updatedAt": 0 }))
+}
+
+/// Store `enhanced` when the notes are still at `base_version`. Version and text stay as they are.
+/// One transaction, never inserts.
+pub fn save_enhanced(conn: &mut Connection, meeting_id: &str, base_version: i64, enhanced: &Value) -> Result<EnhancedSaved, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let mut meeting = read(&tx, Store::Meetings, meeting_id)?;
+    let Some(obj) = meeting.as_object_mut() else { return Ok(EnhancedSaved::Deleted) };
+    let mut notes = notes_of(&Value::Object(obj.clone()));
+    let version = notes["version"].as_i64().unwrap_or(0);
+    if version != base_version {
+        return Ok(EnhancedSaved::Conflict { text: notes["text"].as_str().unwrap_or("").to_string(), version });
+    }
+    notes["enhanced"] = enhanced.clone();
+    let text = notes["text"].as_str().unwrap_or("").to_string();
+    obj.insert("notes".into(), notes);
+    put_in(&tx, Store::Meetings, &meeting)?;
+    tx.commit().map_err(sql)?;
+    Ok(EnhancedSaved::Saved { enhanced: enhanced.clone(), version, text })
+}
+
+/// Mark one AI point removed or restored. `created_at` must be the stored `enhanced.createdAt`.
+/// The notes version does not move.
+pub fn set_block(conn: &mut Connection, meeting_id: &str, created_at: i64, index: usize, removed: bool) -> Result<EnhancedSaved, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let mut meeting = read(&tx, Store::Meetings, meeting_id)?;
+    let Some(obj) = meeting.as_object_mut() else { return Ok(EnhancedSaved::Deleted) };
+    let mut notes = notes_of(&Value::Object(obj.clone()));
+    let version = notes["version"].as_i64().unwrap_or(0);
+    let conflict = |notes: &Value| EnhancedSaved::Conflict { text: notes["text"].as_str().unwrap_or("").to_string(), version };
+    if notes["enhanced"]["createdAt"].as_i64() != Some(created_at) {
+        return Ok(conflict(&notes));
+    }
+    let Some(block) = notes["enhanced"]["blocks"].get_mut(index) else {
+        return Ok(EnhancedSaved::BadBlock("There is no such point.".into()));
+    };
+    if block["kind"] != "ai" {
+        return Ok(EnhancedSaved::BadBlock("Only the AI's points can be removed.".into()));
+    }
+    if removed {
+        block["removed"] = Value::Bool(true);
+    } else if let Some(b) = block.as_object_mut() {
+        b.remove("removed");
+    }
+    let (enhanced, text) = (notes["enhanced"].clone(), notes["text"].as_str().unwrap_or("").to_string());
+    obj.insert("notes".into(), notes);
+    put_in(&tx, Store::Meetings, &meeting)?;
+    tx.commit().map_err(sql)?;
+    Ok(EnhancedSaved::Saved { enhanced, version, text })
+}
+
 fn put_in(tx: &Transaction<'_>, store: Store, value: &Value) -> Result<(), String> {
     if !value.is_object() {
         return Err("Only objects can be stored.".into());

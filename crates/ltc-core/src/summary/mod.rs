@@ -413,6 +413,49 @@ pub fn summarize_blocking(c: &LlmConfig, title: &str, transcript: &str) -> Resul
     }
 }
 
+/// One free-form AI call (blocking) with the configured assistant: `system` rules, `intro` (the
+/// task and any notes) and the transcript. Used by Fill in notes; returns the reply text.
+pub fn complete_blocking(c: &LlmConfig, system: &str, intro: &str, transcript: &str, label: &str) -> Result<String, String> {
+    let text = match c.preset.as_str() {
+        "opencode" => opencode::summarize_blocking(
+            opencode::find_opencode().ok_or("OpenCode CLI not found. Install it from opencode.ai.")?,
+            opencode::OpencodeSummarizeRequest {
+                model: c.model.trim().into(),
+                message: format!("{system}\n\n{intro}\n\nAnswer directly. Do not call any tools; use only the attached transcript."),
+                transcript: transcript.into(),
+            },
+        )?,
+        "claude" => {
+            claude_code::summarize_blocking(
+                claude_code::find_claude().ok_or(CLAUDE_NOT_FOUND)?,
+                claude_code::ClaudeSummarizeRequest {
+                    model: c.model.trim().into(),
+                    system: system.into(),
+                    message: intro.into(),
+                    transcript: transcript.into(),
+                    title: label.into(),
+                },
+            )?
+            .text
+        }
+        _ => {
+            let data = post(c, &json!({
+                "model": c.model.trim(),
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": format!("{intro}\n\nTranscript:\n{transcript}") },
+                ],
+                "temperature": 0.2,
+            }))?;
+            data["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string()
+        }
+    };
+    if text.trim().is_empty() {
+        return Err("The AI returned an empty reply".into());
+    }
+    Ok(text)
+}
+
 const CLAUDE_NOT_FOUND: &str = "Claude Code CLI not found. Install it from claude.com/claude-code and run `claude` once to log in.";
 
 /// Round-trip check; returns the model names the provider reports.
