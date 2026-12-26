@@ -521,8 +521,11 @@ mod tests {
         assert!(recording_now(id), "Stop guards the meeting while it saves");
         // The recorder is idle, the end is not written: every delete is refused.
         assert!(recorder::status(false).meeting_id.is_none());
+        // Other tests may be stopping a meeting at the same time: `status` names one of them.
         let status = status_with_closing(false);
-        assert_eq!((status.state.as_str(), status.meeting_id.as_deref()), ("stopping", Some(id)));
+        assert_eq!(status.state, "stopping");
+        assert!(status.meeting_id.is_some());
+        assert!(crate::util::lock(&CLOSING).iter().any(|m| m == id), "this meeting is in the closing list");
         for (method, params) in [
             ("meetings.delete", json!({ "id": id })),
             ("db.deleteMeeting", json!({ "id": id })),
