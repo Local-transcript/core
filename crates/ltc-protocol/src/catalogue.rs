@@ -44,7 +44,7 @@ pub static METHODS: &[Method] = &[
     // --- core ---------------------------------------------------------------
     m("core.hello", "Handshake: the core's name, version and protocol version.", &[], "{name, version, protocol}"),
     m("core.status", "What the core is doing: pid, uptime, data folder, busy work.", &[], "{version, pid, uptimeSecs, dataDir, modelsDir, busy}"),
-    m("core.shutdown", "Stop the core. With whenIdle it refuses while recording or transcribing.", &[o("whenIdle", "boolean", "refuse while busy (default true)")], "null"),
+    m("core.shutdown", "Stop the core. With whenIdle it refuses while recording (also while Stop saves it) or transcribing.", &[o("whenIdle", "boolean", "refuse while busy (default true)")], "null"),
     m("events.subscribe", "Turn this connection into an event stream (see `events`).", &[o("types", "array", "only these event types (prefixes like `meeting.` match a group)")], "null, then events"),
     // --- settings -----------------------------------------------------------
     m("settings.get", "Every stored setting, or one.", &[o("key", "string", "one setting"), o("withState", "boolean", "without key: {values, readable, message}, readable false while a save would be refused")], "object | value"),

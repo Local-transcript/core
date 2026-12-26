@@ -71,6 +71,8 @@ pub struct Core {
     started: Instant,
     /// Long calls in flight (transcription, downloads, diarization).
     busy: AtomicUsize,
+    /// Stops still saving their meeting (counted as busy until its end is written).
+    pub(crate) saving: AtomicUsize,
     pub(crate) mirror_dir: Option<PathBuf>,
     /// Recordings started with live transcription (no auto-transcribe at Stop).
     pub(crate) live_recordings: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -117,6 +119,7 @@ impl Core {
             events,
             started: Instant::now(),
             busy: AtomicUsize::new(0),
+            saving: AtomicUsize::new(0),
             mirror_dir: config.mirror_dir,
             live_recordings: Default::default(),
             last_event_at: Default::default(),
@@ -144,7 +147,7 @@ impl Core {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::SeqCst) > 0 || crate::recorder::is_recording() || self.transcriptions.any_running()
+        self.busy.load(Ordering::SeqCst) > 0 || self.saving.load(Ordering::SeqCst) > 0 || crate::recorder::is_recording() || self.transcriptions.any_running()
     }
 
     /// Run one API method.

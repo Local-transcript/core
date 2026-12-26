@@ -44,18 +44,21 @@ fn default_title(ms: u64) -> String {
 /// then, but the meeting has no end yet: a delete now would lose the recording.
 static CLOSING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Keeps a meeting in `CLOSING` until it is dropped, also on an early return.
-struct Closing(String);
+/// Keeps a meeting in `CLOSING` (and the core busy, so `shutdown { whenIdle }`
+/// waits) until it is dropped, also on an early return.
+struct Closing(String, Arc<Core>);
 
 impl Closing {
-    fn begin(id: &str) -> Closing {
+    fn begin(core: &Arc<Core>, id: &str) -> Closing {
         crate::util::lock(&CLOSING).push(id.to_string());
-        Closing(id.to_string())
+        core.saving.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Closing(id.to_string(), core.clone())
     }
 }
 
 impl Drop for Closing {
     fn drop(&mut self) {
+        self.1.saving.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         let mut all = crate::util::lock(&CLOSING);
         if let Some(i) = all.iter().position(|m| *m == self.0) {
             all.remove(i);
@@ -291,7 +294,7 @@ impl Core {
     /// while (the sound server's last audio, a slow meeting folder).
     async fn close_recording(self: &Arc<Self>, id: String, stop: impl Future<Output = Result<Result<recorder::StopReply, String>, RpcError>>) -> Result<Value, RpcError> {
         // Guarded from here until the end is written (also when `stop` fails).
-        let _closing = Closing::begin(&id);
+        let _closing = Closing::begin(self, &id);
         // The live text becomes the transcript once its queue drained. Say so
         // before the session hears of Stop: it may finish while the recorder is
         // still closing, and its result has to be the later write.
@@ -535,12 +538,15 @@ mod tests {
             assert_eq!(call_code(&core, method, params).await, Some(ltc_protocol::codes::RECORDING_ACTIVE), "{method}");
         }
         assert!(chunks.join("000000.ogg").exists());
+        // An update takeover (`core.shutdown { whenIdle }`) waits: the core is busy.
+        assert!(core.is_busy(), "a Stop that is still saving makes the core busy");
         // The save finishes: the end is written and the guard is gone.
         release.send(()).unwrap();
         closing.await.unwrap().unwrap();
         assert!(!recording_now(id));
         let meeting = db::get(&db::open(core.data_dir()).unwrap(), "meetings", id).unwrap();
         assert!(meeting["endedAt"].is_number());
+        assert!(!core.is_busy(), "idle again once the end is written");
         assert_eq!(call_code(&core, "meetings.delete", json!({ "id": id })).await, None);
         assert!(!chunks.exists());
     }
@@ -554,6 +560,7 @@ mod tests {
         let failing = async { Ok(Err("The recorder did not stop.".to_string())) };
         assert!(core.close_recording(id.into(), failing).await.is_err());
         assert!(!recording_now(id));
+        assert!(!core.is_busy(), "a failed Stop does not keep the core busy");
     }
 
     #[tokio::test]
