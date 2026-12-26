@@ -115,6 +115,7 @@ impl Core {
                 Ok(count) => {
                     core.progress(&mid, "done", 1.0, json!({ "segments": count }));
                     core.mirror_later(mid.clone(), "if-missing");
+                    core.obsidian_later(&mid, crate::obsidian::Trigger::Finished);
                 }
                 Err(e) if e == CANCELLED => {
                     let dir = core.ctx.user_dir.clone();

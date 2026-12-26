@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 
 use crate::summary::speaker_name;
 
-fn sorted(segments: &[Value]) -> Vec<&Value> {
+pub(crate) fn sorted(segments: &[Value]) -> Vec<&Value> {
     let mut v: Vec<&Value> = segments.iter().collect();
     v.sort_by_key(|s| s["sequence"].as_i64().unwrap_or(0));
     v

@@ -135,6 +135,18 @@ pub fn put_in_test(user_dir: &Path, value: &Value) {
     tx.commit().unwrap();
 }
 
+/// Record what the Obsidian write did (`Meeting.obsidian`): the core's own write path, never inserts.
+/// Returns false when the meeting is gone.
+pub fn set_obsidian(conn: &mut Connection, meeting_id: &str, record: &Value) -> Result<bool, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let mut meeting = read(&tx, Store::Meetings, meeting_id)?;
+    let Some(obj) = meeting.as_object_mut() else { return Ok(false) };
+    obj.insert("obsidian".into(), record.clone());
+    put_in(&tx, Store::Meetings, &meeting)?;
+    tx.commit().map_err(sql)?;
+    Ok(true)
+}
+
 /// What `notes.save` did.
 #[derive(Debug, PartialEq)]
 pub enum NotesSaved {

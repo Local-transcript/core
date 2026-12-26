@@ -323,6 +323,7 @@ impl Core {
             self.emit("job.progress", json!({ "job": "live", "meetingId": id, "stage": "done", "percent": 100 }));
             self.emit("meeting.changed", json!({ "id": id, "change": "updated" }));
             if keep {
+                self.obsidian_later(&id, crate::obsidian::Trigger::Finished);
                 self.mirror_later(id, "if-missing");
             }
         }

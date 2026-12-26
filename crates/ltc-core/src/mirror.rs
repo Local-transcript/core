@@ -107,6 +107,24 @@ fn write(path: &Path, bytes: &[u8]) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// Refresh only `notes.md` of a meeting's folder (after `notes.save`). Nothing when the meeting is
+/// gone or has no notes.
+pub fn write_notes_md(user_dir: &Path, root: &Path, meeting_id: &str) -> Result<(), String> {
+    let meeting = db::get(&db::open(user_dir)?, "meetings", meeting_id)?;
+    if meeting.is_null() {
+        return Ok(());
+    }
+    // Only a folder that is already there: Stop's copy makes it (and writes `notes.md` with it).
+    let folder = root.join(folder_name(&meeting));
+    if !folder.is_dir() {
+        return Ok(());
+    }
+    if let Some(notes) = export::notes_markdown(&meeting) {
+        write(&folder.join("notes.md"), notes.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// `if-missing` (default): copy audio only when the folder has none;
 /// `copy`: always; `skip`: never (the recorder wrote it while recording).
 pub fn mirror_blocking(user_dir: &Path, root: &Path, meeting: &Value, segments: &[Value], audio: &str) -> Result<Vec<String>, String> {

@@ -331,6 +331,7 @@ impl Core {
         // The meeting folder: transcript files, meeting.json, and the audio
         // when the recorder could not append it live.
         self.mirror_later(id.clone(), "if-missing");
+        self.obsidian_later(&id, crate::obsidian::Trigger::Finished);
         let live = crate::util::lock(&self.live_recordings).remove(&id);
         self.auto_transcribe_later(id.clone(), live);
         self.emit("meeting.changed", json!({ "id": id, "change": "updated" }));

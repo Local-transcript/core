@@ -3,6 +3,7 @@
 //! `notes.save` is one version-checked write to the meeting record (`db::save_notes`). It never
 //! inserts, holds nothing that Stop or delete wait for, and does not look at the recording state.
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ltc_protocol::{codes, RpcError};
 use serde_json::{json, Value};
@@ -97,7 +98,7 @@ pub fn read_notes(meeting: &Value) -> Value {
 }
 
 impl Core {
-    pub(crate) async fn notes_methods(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn notes_methods(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, RpcError> {
         let id = str_param(&params, "meetingId")?;
         let dir = self.ctx.user_dir.clone();
         match method {
@@ -124,6 +125,8 @@ impl Core {
                     NotesSaved::Saved { version, .. } => {
                         self.emit("meeting.notes", json!({ "meetingId": id, "version": version }));
                         self.emit("meeting.changed", json!({ "id": id, "change": "notes" }));
+                        // `notes.md` and the Obsidian note follow, later and on their own.
+                        self.obsidian_later(&id, crate::obsidian::Trigger::NotesSaved);
                         Ok(json!({ "version": version }))
                     }
                     NotesSaved::Deleted => Ok(json!({ "version": 0, "deleted": true })),
