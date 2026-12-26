@@ -56,7 +56,7 @@ pub struct StartReply {
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-    /// 'idle' | 'recording' | 'paused' | 'error'
+    /// 'idle' | 'recording' | 'paused' | 'error' (the core also says 'stopping' while Stop saves the meeting)
     pub state: String,
     pub meeting_id: Option<String>,
     pub elapsed_ms: u64,

@@ -40,14 +40,50 @@ fn default_title(ms: u64) -> String {
     }
 }
 
-/// Is `id` the meeting the recorder is working on (recording, paused, or in an
-/// error that the user can still stop)?
+/// Meetings whose Stop is still saving them. The recorder already says idle
+/// then, but the meeting has no end yet: a delete now would lose the recording.
+static CLOSING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps a meeting in `CLOSING` until it is dropped, also on an early return.
+struct Closing(String);
+
+impl Closing {
+    fn begin(id: &str) -> Closing {
+        crate::util::lock(&CLOSING).push(id.to_string());
+        Closing(id.to_string())
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        let mut all = crate::util::lock(&CLOSING);
+        if let Some(i) = all.iter().position(|m| *m == self.0) {
+            all.remove(i);
+        }
+    }
+}
+
+/// Is `id` the meeting the recorder is working on (recording, paused, in an
+/// error that the user can still stop), or being saved by Stop?
 pub(crate) fn recording_now(id: &str) -> bool {
     #[cfg(test)]
     if crate::util::lock(&tests::PRETEND_RECORDING).iter().any(|m| m == id) {
         return true;
     }
-    recorder::status(false).meeting_id.as_deref() == Some(id)
+    crate::util::lock(&CLOSING).iter().any(|m| m == id) || recorder::status(false).meeting_id.as_deref() == Some(id)
+}
+
+/// The recorder's status; while Stop saves a meeting the recorder is idle, so
+/// say `stopping` with that meeting instead (other windows keep it hidden).
+fn status_with_closing(diagnostics: bool) -> recorder::Status {
+    let mut status = recorder::status(diagnostics);
+    if status.meeting_id.is_none() {
+        if let Some(id) = crate::util::lock(&CLOSING).first() {
+            status.state = "stopping".into();
+            status.meeting_id = Some(id.clone());
+        }
+    }
+    status
 }
 
 /// Refuse to delete a meeting, or its audio, while it is being recorded: the
@@ -78,7 +114,7 @@ impl Core {
             }
             "recording.status" => {
                 let diagnostics = params.get("diagnostics").and_then(Value::as_bool).unwrap_or(false);
-                ok(json!(off(move || recorder::status(diagnostics)).await?))
+                ok(json!(off(move || status_with_closing(diagnostics)).await?))
             }
             "recording.retry" => ok(json!(off(recorder::retry).await?)),
             "recording.liveTake" => Ok((Value::Null, Some(recorder::live_take()))),
@@ -254,6 +290,8 @@ impl Core {
     /// Stop of the recording `id`; `stop` closes the recorder, which takes a
     /// while (the sound server's last audio, a slow meeting folder).
     async fn close_recording(self: &Arc<Self>, id: String, stop: impl Future<Output = Result<Result<recorder::StopReply, String>, RpcError>>) -> Result<Value, RpcError> {
+        // Guarded from here until the end is written (also when `stop` fails).
+        let _closing = Closing::begin(&id);
         // The live text becomes the transcript once its queue drained. Say so
         // before the session hears of Stop: it may finish while the recorder is
         // still closing, and its result has to be the later write.
@@ -459,6 +497,60 @@ mod tests {
         assert_eq!(call_code(&core, "meetings.delete", json!({ "id": id })).await, None);
         assert!(!chunks.exists());
         assert!(db::get(&db::open(core.data_dir()).unwrap(), "meetings", id).unwrap().is_null());
+    }
+
+    #[tokio::test]
+    async fn a_meeting_that_stop_is_still_saving_cannot_be_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let core = recording_live(root.path());
+        let id = "rec-closing-1";
+        let chunks = meeting_with_audio(&core, id);
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let stop = async move {
+            let _ = held.await;
+            Ok(Ok(stopped()))
+        };
+        let spawned = core.clone();
+        let closing = tokio::spawn(async move { spawned.close_recording(id.into(), stop).await });
+        for _ in 0..1000 {
+            if recording_now(id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(recording_now(id), "Stop guards the meeting while it saves");
+        // The recorder is idle, the end is not written: every delete is refused.
+        assert!(recorder::status(false).meeting_id.is_none());
+        let status = status_with_closing(false);
+        assert_eq!((status.state.as_str(), status.meeting_id.as_deref()), ("stopping", Some(id)));
+        for (method, params) in [
+            ("meetings.delete", json!({ "id": id })),
+            ("db.deleteMeeting", json!({ "id": id })),
+            ("db.delete", json!({ "store": "meetings", "key": id })),
+            ("recordings.delete", json!({ "meetingId": id })),
+        ] {
+            assert_eq!(call_code(&core, method, params).await, Some(ltc_protocol::codes::RECORDING_ACTIVE), "{method}");
+        }
+        assert!(chunks.join("000000.ogg").exists());
+        // The save finishes: the end is written and the guard is gone.
+        release.send(()).unwrap();
+        closing.await.unwrap().unwrap();
+        assert!(!recording_now(id));
+        let meeting = db::get(&db::open(core.data_dir()).unwrap(), "meetings", id).unwrap();
+        assert!(meeting["endedAt"].is_number());
+        assert_eq!(call_code(&core, "meetings.delete", json!({ "id": id })).await, None);
+        assert!(!chunks.exists());
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_fails_does_not_keep_the_meeting_guarded() {
+        let root = tempfile::tempdir().unwrap();
+        let core = recording_live(root.path());
+        let id = "rec-closing-2";
+        meeting_with_audio(&core, id);
+        let failing = async { Ok(Err("The recorder did not stop.".to_string())) };
+        assert!(core.close_recording(id.into(), failing).await.is_err());
+        assert!(!recording_now(id));
     }
 
     #[tokio::test]

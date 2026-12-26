@@ -96,7 +96,7 @@ pub static METHODS: &[Method] = &[
     ),
     m("recording.pause", "Pause the running recording.", &[], "null"),
     m("recording.resume", "Resume the paused recording.", &[], "null"),
-    m("recording.status", "State, elapsed time, levels and errors of the recording.", &[o("diagnostics", "boolean", "include audio diagnostics")], "RecorderStatus"),
+    m("recording.status", "State, elapsed time, levels and errors of the recording. State is stopping (with the meeting id) while Stop saves it.", &[o("diagnostics", "boolean", "include audio diagnostics")], "RecorderStatus"),
     m("recording.retry", "Write chunks held after a storage error again.", &[], "boolean (true = nothing held)"),
     Method { binary_out: true, ..m("recording.liveTake", "Audio recorded since the last call: 16 kHz mono s16le.", &[], "{bytes}") },
     m("recording.stop", "Stop and save the recording; the meeting gets its duration and diagnostics.", &[], "{meetingId, mimeType, durationMs, chunkCount, unsavedChunks, mirrorOk, diagnostics}"),
