@@ -162,16 +162,68 @@ pub fn transcript_json(meeting_id: &str, title: &str, segments: &[Value], agenda
     serde_json::to_string_pretty(&Value::Object(out)).unwrap_or_default()
 }
 
+/// The notes as shown, without the AI points the owner removed: `(is_ai, text)` per line.
+fn notes_entries(meeting: &Value) -> Vec<(bool, String)> {
+    if !meeting["notes"].is_object() {
+        return vec![];
+    }
+    crate::notes::view(&meeting["notes"])
+        .into_iter()
+        .filter(|e| e["removed"].as_bool() != Some(true))
+        .map(|e| (e["kind"] == "ai", e["text"].as_str().unwrap_or("").to_string()))
+        .collect()
+}
+
+/// The meeting's notes as a Markdown document (`notes.md`); `None` when it has no notes.
+pub fn notes_markdown(meeting: &Value) -> Option<String> {
+    let entries = notes_entries(meeting);
+    if entries.is_empty() {
+        return None;
+    }
+    let title = meeting["title"].as_str().unwrap_or("Untitled");
+    let body: Vec<String> = entries.iter().map(|(ai, t)| if *ai { format!("- {t} *(AI)*") } else { t.clone() }).collect();
+    Some(format!("# {title}\n\n## Notes\n\n{}\n", body.join("\n\n")))
+}
+
 /// A meeting's export in one format (`txt`, `md`, `json`).
 pub fn render(format: &str, meeting: &Value, segments: &[Value]) -> Result<String, String> {
     let segs = named(segments, &meeting["speakerNames"]);
     let agenda: Vec<Value> = meeting["agenda"]["items"].as_array().cloned().unwrap_or_default();
     let title = meeting["title"].as_str().unwrap_or("Untitled");
     let at = meeting["startedAt"].as_i64().or_else(|| meeting["createdAt"].as_i64()).unwrap_or(0);
+    let notes = notes_entries(meeting);
     Ok(match format {
-        "txt" => transcript_text(&segs, &agenda),
-        "md" => transcript_markdown(title, at, &segs, &agenda),
-        "json" => transcript_json(meeting["id"].as_str().unwrap_or(""), title, &segs, &agenda),
+        "txt" => {
+            let base = transcript_text(&segs, &agenda);
+            if notes.is_empty() {
+                base
+            } else {
+                let lines: Vec<String> = notes.iter().map(|(ai, t)| if *ai { format!("(AI) {t}") } else { t.clone() }).collect();
+                format!("Notes:\n{}\n\n{base}", lines.join("\n"))
+            }
+        }
+        "md" => {
+            let base = transcript_markdown(title, at, &segs, &agenda);
+            let head = base.find("\n\nRecorded: ").and_then(|i| base[i + 2..].find("\n\n").map(|j| i + 2 + j + 2));
+            match (notes.is_empty(), head) {
+                (false, Some(at)) => {
+                    let lines: Vec<String> = notes.iter().map(|(ai, t)| if *ai { format!("- {t} *(AI)*") } else { t.clone() }).collect();
+                    format!("{}## Notes\n\n{}\n\n{}", &base[..at], lines.join("\n\n"), &base[at..])
+                }
+                _ => base,
+            }
+        }
+        "json" => {
+            let base = transcript_json(meeting["id"].as_str().unwrap_or(""), title, &segs, &agenda);
+            if notes.is_empty() {
+                base
+            } else {
+                let mut v: Value = serde_json::from_str(&base).map_err(|e| e.to_string())?;
+                let lines: Vec<Value> = notes.iter().map(|(ai, t)| json!({ "kind": if *ai { "ai" } else { "owner" }, "text": t })).collect();
+                v["notes"] = json!({ "text": meeting["notes"]["text"], "updatedAt": meeting["notes"]["updatedAt"], "view": lines });
+                serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+            }
+        }
         "agenda" => agenda_document(title, at, &agenda),
         other => return Err(format!("Unknown format {other}: use txt, md, json, agenda or audio.")),
     })
@@ -224,5 +276,23 @@ mod tests {
         assert_eq!(j["agenda"][0].get("id"), None);
         assert_eq!(audio_extension("audio/ogg;codecs=opus"), "ogg");
         assert_eq!(audio_extension("audio/mp4;codecs=opus"), "mp4");
+    }
+
+    #[test]
+    fn exports_carry_the_notes() {
+        let segs = vec![json!({ "sequence": 0, "startMs": 0, "endMs": 1, "text": "hello" })];
+        let plain = json!({ "id": "m", "title": "T", "startedAt": 0 });
+        let with = json!({ "id": "m", "title": "T", "startedAt": 0, "notes": { "text": "a\nb", "version": 1, "updatedAt": 7,
+            "enhanced": { "blocks": [{ "kind": "owner", "text": "a" }, { "kind": "ai", "text": "pt" }, { "kind": "ai", "text": "gone", "removed": true }] } } });
+        // Without notes the output is what it was.
+        assert_eq!(render("txt", &plain, &segs).unwrap(), "hello");
+        assert_eq!(render("txt", &with, &segs).unwrap(), "Notes:\na\n(AI) pt\nb\n\nhello");
+        let md = render("md", &with, &segs).unwrap();
+        assert!(md.starts_with("# T\n\nRecorded: ") && md.contains("\n\n## Notes\n\na\n\n- pt *(AI)*\n\nb\n\n**[00:00]** hello"), "{md}");
+        let j: Value = serde_json::from_str(&render("json", &with, &segs).unwrap()).unwrap();
+        assert_eq!(j["notes"]["text"], "a\nb");
+        assert_eq!(j["notes"]["view"].as_array().unwrap().len(), 3);
+        assert!(serde_json::from_str::<Value>(&render("json", &plain, &segs).unwrap()).unwrap().get("notes").is_none());
+        assert!(notes_markdown(&plain).is_none());
     }
 }

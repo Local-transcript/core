@@ -87,6 +87,87 @@ fn parse(json: String) -> Result<Value, String> {
     serde_json::from_str(&json).map_err(|e| format!("Stored value is damaged: {e}"))
 }
 
+/// Meeting fields only `notes.save` (and later the Obsidian export) may write. A client's
+/// whole-record `put`/`put_if_unchanged` or a `patch` never changes them.
+const PROTECTED: &[&str] = &["notes", "obsidian"];
+
+fn without_protected(meeting: &Value) -> Value {
+    let mut copy = meeting.clone();
+    if let Some(obj) = copy.as_object_mut() {
+        for field in PROTECTED {
+            obj.remove(*field);
+        }
+    }
+    copy
+}
+
+/// `value` with the stored `notes`/`obsidian` of the same meeting in place of whatever the
+/// caller sent (none stored: none kept).
+fn keep_notes(tx: &Transaction<'_>, store: Store, value: &Value) -> Result<Value, String> {
+    if store != Store::Meetings {
+        return Ok(value.clone());
+    }
+    let mut out = value.clone();
+    let Some(obj) = out.as_object_mut() else { return Ok(out) };
+    let stored = match value.get("id").and_then(Value::as_str) {
+        Some(id) => read(tx, store, id)?,
+        None => Value::Null,
+    };
+    for field in PROTECTED {
+        match stored.get(*field) {
+            Some(v) => {
+                obj.insert((*field).to_string(), v.clone());
+            }
+            None => {
+                obj.remove(*field);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Test helper: store `value` as it is (the way an AI step would write `notes.enhanced`).
+#[cfg(test)]
+pub fn put_in_test(user_dir: &Path, value: &Value) {
+    let mut conn = open(user_dir).unwrap();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+    put_in(&tx, Store::Meetings, value).unwrap();
+    tx.commit().unwrap();
+}
+
+/// What `notes.save` did.
+#[derive(Debug, PartialEq)]
+pub enum NotesSaved {
+    Saved { version: i64, updated_at: i64 },
+    Deleted,
+    Conflict { text: String, version: i64 },
+}
+
+/// Save the notes text of a meeting when `base_version` is still the stored version: one
+/// transaction, never inserts (a deleted meeting stays deleted). The AI part (`enhanced`) stays.
+pub fn save_notes(conn: &mut Connection, meeting_id: &str, text: &str, base_version: i64, now: i64) -> Result<NotesSaved, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let mut meeting = read(&tx, Store::Meetings, meeting_id)?;
+    let Some(obj) = meeting.as_object_mut() else { return Ok(NotesSaved::Deleted) };
+    let notes = obj.get("notes").cloned().unwrap_or(Value::Null);
+    let version = notes.get("version").and_then(Value::as_i64).unwrap_or(0);
+    if version != base_version {
+        let current = notes.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+        return Ok(NotesSaved::Conflict { text: current, version });
+    }
+    let mut next = Map::new();
+    next.insert("text".into(), Value::String(text.to_string()));
+    next.insert("version".into(), Value::from(version + 1));
+    next.insert("updatedAt".into(), Value::from(now));
+    if let Some(enhanced) = notes.get("enhanced") {
+        next.insert("enhanced".into(), enhanced.clone());
+    }
+    obj.insert("notes".into(), Value::Object(next));
+    put_in(&tx, Store::Meetings, &meeting)?;
+    tx.commit().map_err(sql)?;
+    Ok(NotesSaved::Saved { version: version + 1, updated_at: now })
+}
+
 fn put_in(tx: &Transaction<'_>, store: Store, value: &Value) -> Result<(), String> {
     if !value.is_object() {
         return Err("Only objects can be stored.".into());
@@ -170,7 +251,8 @@ pub fn get_by_index(conn: &Connection, store: &str, index: &str, key: &str) -> R
 pub fn put(conn: &mut Connection, store: &str, value: &Value) -> Result<(), String> {
     let store = Store::parse(store)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-    put_in(&tx, store, value)?;
+    let value = keep_notes(&tx, store, value)?;
+    put_in(&tx, store, &value)?;
     tx.commit().map_err(sql)
 }
 
@@ -189,7 +271,8 @@ pub fn put_if_exists(conn: &mut Connection, store: &str, value: &Value) -> Resul
     if !exists(&tx, store, &key)? {
         return Ok(false);
     }
-    put_in(&tx, store, value)?;
+    let value = keep_notes(&tx, store, value)?;
+    put_in(&tx, store, &value)?;
     tx.commit().map_err(sql)?;
     Ok(true)
 }
@@ -199,9 +282,14 @@ pub fn patch(
     conn: &mut Connection,
     store: &str,
     key: &str,
-    patch: Map<String, Value>,
+    mut patch: Map<String, Value>,
 ) -> Result<Value, String> {
     let store = Store::parse(store)?;
+    if store == Store::Meetings {
+        for field in PROTECTED {
+            patch.remove(*field);
+        }
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
     let mut current = read(&tx, store, key)?;
     if current.is_null() {
@@ -227,10 +315,18 @@ pub fn put_if_unchanged(
     let key = store.key_of(value)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
     let current = read(&tx, store, &key)?;
-    if current.is_null() || &current != expected {
+    if current.is_null() {
         return Ok(false);
     }
-    put_in(&tx, store, value)?;
+    if store == Store::Meetings {
+        if without_protected(&current) != without_protected(expected) {
+            return Ok(false);
+        }
+    } else if &current != expected {
+        return Ok(false);
+    }
+    let value = keep_notes(&tx, store, value)?;
+    put_in(&tx, store, &value)?;
     tx.commit().map_err(sql)?;
     Ok(true)
 }

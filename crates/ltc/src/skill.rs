@@ -23,6 +23,7 @@ same API: anything the app can do, you can do here.
   Ctrl+C cancels; `--json` waits and prints `{meetingId, segments}`; `--detach`
   returns at once (`ltc events --type job.` to follow). Runs are queued.
 - Default model/language: settings `transcription.model` / `transcription.language`.
+- `ltc notes get <id>` / `ltc notes save <id> --text T` (or `--file`, or standard input): the owner's own notes of a meeting; a save is refused (exit 1) when the notes changed since `--base`.
 - `ltc summarize <id>`: TL;DR, key points, action items with the AI assistant in
   setting `llm-config` (`{preset: ollama|openai|openwebui|anthropic|custom|opencode|claude,
   baseUrl, completionsPath, apiKey, model, extract?, language?, instructions?}`). It sends

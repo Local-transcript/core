@@ -46,10 +46,10 @@ static CLOSING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new()
 
 /// Keeps a meeting in `CLOSING` (and the core busy, so `shutdown { whenIdle }`
 /// waits) until it is dropped, also on an early return.
-struct Closing(String, Arc<Core>);
+pub(crate) struct Closing(String, Arc<Core>);
 
 impl Closing {
-    fn begin(core: &Arc<Core>, id: &str) -> Closing {
+    pub(crate) fn begin(core: &Arc<Core>, id: &str) -> Closing {
         crate::util::lock(&CLOSING).push(id.to_string());
         core.saving.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Closing(id.to_string(), core.clone())

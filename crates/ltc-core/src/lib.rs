@@ -37,6 +37,7 @@ pub mod recording;
 pub mod transcription;
 pub mod summary;
 mod netlog;
+pub mod notes;
 pub mod export;
 pub mod mirror;
 mod housekeeping;

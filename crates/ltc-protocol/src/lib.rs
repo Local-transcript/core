@@ -43,6 +43,8 @@ pub mod codes {
     pub const BUSY: i64 = 2;
     /// Refused because the meeting is still being recorded; stop it first.
     pub const RECORDING_ACTIVE: i64 = 3;
+    /// `notes.save` was based on an older version; the error's `data` holds `{text, version}`.
+    pub const NOTES_CONFLICT: i64 = 4;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,11 +60,18 @@ pub struct Request {
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    /// Extra detail some codes carry (`NOTES_CONFLICT`: the current `{text, version}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 impl RpcError {
     pub fn new(code: i64, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self { code, message: message.into(), data: None }
+    }
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
     }
     pub fn failed(message: impl Into<String>) -> Self {
         Self::new(codes::FAILED, message)

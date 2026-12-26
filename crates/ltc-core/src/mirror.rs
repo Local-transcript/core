@@ -140,6 +140,9 @@ pub fn mirror_blocking(user_dir: &Path, root: &Path, meeting: &Value, segments: 
     if !agenda.is_empty() {
         written.push(write(&folder.join("agenda.md"), export::render("agenda", meeting, segments)?.as_bytes())?);
     }
+    if let Some(notes) = export::notes_markdown(meeting) {
+        written.push(write(&folder.join("notes.md"), notes.as_bytes())?);
+    }
     written.push(write(&folder.join("transcript.txt"), export::render("txt", meeting, segments)?.as_bytes())?);
     if !segments.is_empty() {
         written.push(write(&folder.join("transcript.md"), export::render("md", meeting, segments)?.as_bytes())?);
@@ -371,5 +374,24 @@ mod tests {
         assert_eq!(written.len(), 6);
         // Audio already there: not copied again.
         assert_eq!(mirror_blocking(&user, &root, &m, &segs, "if-missing").unwrap().len(), 5);
+    }
+
+    #[test]
+    fn mirrors_the_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (user, root) = (tmp.path().join("user"), tmp.path().join("Docs"));
+        let m = json!({ "id": "m-00000002", "title": "Sync", "startedAt": 0, "transcriptionStatus": "completed",
+            "notes": { "text": "buy milk\n\ncall Ana", "version": 1, "updatedAt": 5, "enhanced": { "blocks": [
+                { "kind": "owner", "text": "buy milk" }, { "kind": "ai", "text": "milk is oat" }, { "kind": "ai", "text": "dropped", "removed": true } ] } } });
+        let segs = vec![json!({ "sequence": 0, "startMs": 0, "endMs": 1, "text": "hello" })];
+        let written = mirror_blocking(&user, &root, &m, &segs, "skip").unwrap();
+        let folder = root.join("Sync-00000002");
+        assert_eq!(std::fs::read_to_string(folder.join("notes.md")).unwrap(), "# Sync\n\n## Notes\n\nbuy milk\n\n- milk is oat *(AI)*\n\ncall Ana\n");
+        assert!(std::fs::read_to_string(folder.join("transcript.txt")).unwrap().starts_with("Notes:\nbuy milk\n(AI) milk is oat\ncall Ana\n\nhello"));
+        assert!(written.iter().any(|p| p.ends_with("notes.md")));
+        // No notes, no notes.md.
+        let plain = json!({ "id": "m-00000003", "title": "Plain", "startedAt": 0 });
+        mirror_blocking(&user, &root, &plain, &segs, "skip").unwrap();
+        assert!(!root.join("Plain-00000003").join("notes.md").exists());
     }
 }

@@ -101,6 +101,11 @@ enum Cmd {
     Summarize { id: String },
     /// Microphones and outputs the recorder can use.
     Devices,
+    /// A meeting's own notes.
+    Notes {
+        #[command(subcommand)]
+        command: NotesCmd,
+    },
     /// Transcription models.
     Models {
         #[command(subcommand)]
@@ -151,6 +156,24 @@ enum Cmd {
     /// `ltc <namespace> <method> …` for every other API method.
     #[command(external_subcommand)]
     Generated(Vec<String>),
+}
+
+#[derive(Subcommand)]
+enum NotesCmd {
+    /// Show the notes (`--json`: text, version, view).
+    Get { id: String },
+    /// Save the notes from `--text`, `--file` or standard input. Refused (exit 1) when the notes
+    /// changed since `--base` (default: the version now); the newest text is then in the message.
+    Save {
+        id: String,
+        #[arg(long, conflicts_with = "file")]
+        text: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// The version you last read (`ltc notes get`).
+        #[arg(long)]
+        base: Option<i64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -235,6 +258,14 @@ impl From<ltc_protocol::RpcError> for CliError {
     fn from(e: ltc_protocol::RpcError) -> Self {
         if e.code == ltc_protocol::codes::INVALID_PARAMS || e.code == ltc_protocol::codes::METHOD_NOT_FOUND {
             Self::Usage(e.message)
+        } else if e.code == ltc_protocol::codes::NOTES_CONFLICT {
+            let data = e.data.unwrap_or_default();
+            Self::Failed(format!(
+                "{} The newest version is {} and its text is:\n{}",
+                e.message,
+                data["version"],
+                data["text"].as_str().unwrap_or("")
+            ))
         } else {
             Self::Failed(e.message)
         }
@@ -341,6 +372,39 @@ async fn run_with(client: &Client, command: Cmd, json_out: bool) -> Result<(), C
             let hits = client.call("meetings.search", json!({ "query": query, "limit": limit })).await?;
             if json_out { output::print_json(&hits) } else { output::hits(&hits) }
         }
+        Cmd::Notes { command } => match command {
+            NotesCmd::Get { id } => {
+                let n = client.call("notes.get", json!({ "meetingId": id })).await?;
+                if json_out {
+                    output::print_json(&n);
+                } else {
+                    for e in n["view"].as_array().into_iter().flatten().filter(|e| e["removed"] != true) {
+                        let t = e["text"].as_str().unwrap_or("");
+                        if e["kind"] == "ai" { println!("(AI) {t}") } else { println!("{t}") }
+                    }
+                }
+            }
+            NotesCmd::Save { id, text, file, base } => {
+                let text = match (text, file) {
+                    (Some(t), _) => t,
+                    (None, Some(path)) => std::fs::read_to_string(&path)
+                        .map_err(|e| CliError::Failed(format!("Could not read {}: {e}", path.display())))?,
+                    (None, None) => {
+                        let mut t = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut t).map_err(|e| CliError::Failed(e.to_string()))?;
+                        t
+                    }
+                };
+                let base = match base {
+                    Some(b) => b,
+                    None => client.call("notes.get", json!({ "meetingId": id })).await?["version"].as_i64().unwrap_or(0),
+                };
+                let r = client.call("notes.save", json!({ "meetingId": id, "text": text, "baseVersion": base })).await?;
+                if json_out {
+                    output::print_json(&r);
+                }
+            }
+        },
         Cmd::Rename { id, title } => {
             client.call("meetings.rename", json!({ "id": id, "title": title })).await?;
         }
