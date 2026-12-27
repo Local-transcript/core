@@ -17,9 +17,10 @@ use crate::util::lock;
 /// The most characters `notes.text` may hold.
 pub const MAX_NOTES_CHARS: usize = 120_000;
 
-/// The lines of the notes that count as the owner's: non-empty after trimming spaces.
+/// The lines of the notes that count as the owner's: non-blank lines, trailing spaces removed,
+/// leading indents kept (nested lists stay nested).
 pub fn owner_lines(text: &str) -> Vec<String> {
-    text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+    text.lines().map(|l| l.trim_end().to_string()).filter(|l| !l.trim().is_empty()).collect()
 }
 
 /// The notes as shown (the one placement rule): the owner's lines in order; an AI point stays
@@ -57,7 +58,7 @@ pub fn view(notes: &Value) -> Vec<Value> {
     let mut anchor: Option<(String, usize)> = None;
     for (i, b) in blocks.iter().enumerate() {
         if b["kind"] == "owner" {
-            let t = b["text"].as_str().unwrap_or("").trim().to_string();
+            let t = b["text"].as_str().unwrap_or("").to_string();
             let n = owner_seen.entry(t.clone()).or_insert(0);
             *n += 1;
             anchor = Some((t, *n));
@@ -533,7 +534,7 @@ mod tests {
     #[test]
     fn placement_rule() {
         let notes = json!({
-            "text": "intro\n\n  budget  \nbudget\nend",
+            "text": "intro\n\nbudget  \nbudget\nend",
             "enhanced": { "blocks": [
                 { "kind": "ai", "text": "top point" },
                 { "kind": "owner", "text": "intro" },
@@ -571,7 +572,7 @@ mod tests {
         let kinds: Vec<_> = view(&two).iter().map(|e| e["text"].as_str().unwrap().to_string()).collect();
         assert_eq!(kinds.first().map(String::as_str), Some("top point"));
         assert!(view(&two).iter().any(|e| e["text"] == "after second budget" && e["orphan"] == true));
-        assert_eq!(owner_lines("a\n \n  b  \n"), vec!["a", "b"]);
+        assert_eq!(owner_lines("a\n \n  b  \n"), vec!["a", "  b"]);
     }
 
     // --- Fill in notes (C2), with a fake AI on localhost -------------------------------------
@@ -636,6 +637,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notes_md_shows_the_ai_points_after_fill_in_notes_and_indents_stay() {
+        crate::obsidian::AFTER_STOP_MS.store(50, std::sync::atomic::Ordering::SeqCst);
+        let root = tempfile::tempdir().unwrap();
+        let core = open(root.path());
+        seed_transcript(root.path(), "m1", "Plan\n  - sub item\n");
+        // The meeting folder exists (Stop made it).
+        let folder = root.path().join("mirror").join(crate::mirror::folder_name(&stored(root.path(), "m1")));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut events = core.subscribe();
+        let (config, _server) = fake_ai("after 1: Decision: go", 0);
+        call(&core, "notes.enhance", json!({ "meetingId": "m1", "config": config })).await.unwrap();
+        for _ in 0..60 {
+            if std::fs::read_to_string(folder.join("notes.md")).map(|t| t.contains("*(AI)*")).unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let md = std::fs::read_to_string(folder.join("notes.md")).expect("notes.md written");
+        assert!(md.contains("- Decision: go *(AI)*"), "{md}");
+        assert!(md.contains("\n  - sub item"), "indent kept: {md}");
+        while events.try_recv().is_ok() {}
+    }
+
+    #[test]
+    fn owner_lines_keep_indents_and_drop_blank_lines_and_trailing_spaces() {
+        assert_eq!(owner_lines("- a  \n\t\n    - b\r\n   \n"), vec!["- a", "    - b"]);
+    }
+
+    #[tokio::test]
     async fn a_good_reply_adds_points_and_keeps_every_owner_line() {
         let root = tempfile::tempdir().unwrap();
         let core = open(root.path());
@@ -646,7 +676,7 @@ mod tests {
         let shape: Vec<(String, String)> = out["blocks"].as_array().unwrap().iter().map(|b| (b["kind"].as_str().unwrap().into(), b["text"].as_str().unwrap().into())).collect();
         assert_eq!(
             shape.iter().map(|(k, t)| (k.as_str(), t.as_str())).collect::<Vec<_>>(),
-            [("ai", "Decision: budget approved"), ("owner", "Budget"), ("ai", "Cap is 5k"), ("owner", "Friday launch"), ("ai", "Ship date is Friday (Ana)")]
+            [("ai", "Decision: budget approved"), ("owner", "Budget"), ("ai", "Cap is 5k"), ("owner", "  Friday launch"), ("ai", "Ship date is Friday (Ana)")]
         );
         assert_eq!((out["model"].as_str(), out["basedOnVersion"].as_i64(), out["version"].as_i64()), (Some("fake-1"), Some(1), Some(1)));
         assert_eq!(out["destination"], Value::Null);
@@ -659,17 +689,17 @@ mod tests {
         assert_eq!(m["notes"]["enhanced"]["blocks"], out["blocks"]);
         // The AI saw the numbered lines and the transcript.
         let request = server.join().unwrap();
-        assert!(request.contains("1: Budget") && request.contains("2: Friday launch") && request.contains("We agreed to ship on Friday."), "{request}");
+        assert!(request.contains("1: Budget") && request.contains("2:   Friday launch") && request.contains("We agreed to ship on Friday."), "{request}");
         let mut seen = vec![];
         while let Ok(e) = events.try_recv() {
             seen.push((e["type"].as_str().unwrap().to_string(), e["version"].clone()));
         }
         assert!(seen.contains(&("meeting.notes".into(), json!(1))));
         // The owner keeps typing: the points stay with their lines, an orphan goes to the end.
-        call(&core, "notes.save", json!({ "meetingId": "m1", "text": "Friday launch\nnew line", "baseVersion": 1 })).await.unwrap();
+        call(&core, "notes.save", json!({ "meetingId": "m1", "text": "  Friday launch\nnew line", "baseVersion": 1 })).await.unwrap();
         let got = call(&core, "notes.get", json!({ "meetingId": "m1" })).await.unwrap();
         let view: Vec<String> = got["view"].as_array().unwrap().iter().map(|v| format!("{}:{}{}", v["kind"].as_str().unwrap(), v["text"].as_str().unwrap(), if v["orphan"] == true { "!" } else { "" })).collect();
-        assert_eq!(view, ["ai:Decision: budget approved", "owner:Friday launch", "ai:Ship date is Friday (Ana)", "owner:new line", "ai:Cap is 5k!"]);
+        assert_eq!(view, ["ai:Decision: budget approved", "owner:  Friday launch", "ai:Ship date is Friday (Ana)", "owner:new line", "ai:Cap is 5k!"]);
     }
 
     #[tokio::test]

@@ -477,18 +477,18 @@ impl Core {
                     _ => return,
                 }
             }
-            core.automatic_write(&key.1, trigger == Trigger::NotesSaved).await;
+            core.automatic_write(&key.1).await;
         });
     }
 
     /// The write itself: setting and meeting are read now. Failures are events, never errors.
-    async fn automatic_write(&self, id: &str, notes_md: bool) {
-        if notes_md {
-            let settings = self.settings_map().await;
-            if mirror::enabled(&settings) {
-                let (dir, root, mid) = (self.ctx.user_dir.clone(), mirror::root(&settings, self.mirror_dir.as_deref()), id.to_string());
-                let _ = tokio::task::spawn_blocking(move || mirror::write_notes_md(&dir, &root, &mid)).await;
-            }
+    /// `notes.md` is always refreshed too (cheap, existing folder only): a `Finished` trigger can
+    /// replace a waiting `NotesSaved` one, and AI points change under `Finished`.
+    async fn automatic_write(&self, id: &str) {
+        let settings = self.settings_map().await;
+        if mirror::enabled(&settings) {
+            let (dir, root, mid) = (self.ctx.user_dir.clone(), mirror::root(&settings, self.mirror_dir.as_deref()), id.to_string());
+            let _ = tokio::task::spawn_blocking(move || mirror::write_notes_md(&dir, &root, &mid)).await;
         }
         match self.obsidian_run(id).await {
             Ok(Outcome::Done { status, path }) if matches!(status, Status::Written | Status::SideCopy) => {
@@ -607,7 +607,7 @@ mod tests {
         let callout_at = out.find("> [!note]- Transcript").unwrap();
         assert!(notes_at < callout_at);
         let notes = &out[notes_at..callout_at];
-        assert!(notes.contains("own line\n") && notes.contains("\nsecond\n"), "{notes}");
+        assert!(notes.contains("own line\n") && notes.contains("\n  second\n"), "{notes}");
         assert!(notes.contains("**AI points**\n\n- lost (AI)"), "{notes}");
         assert!(!notes.contains("removed one"));
         // Every transcript line, also inner ones, sits in the callout.
