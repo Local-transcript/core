@@ -28,6 +28,14 @@ const CAPTURE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const DELIVERY_WAIT: Duration = Duration::from_millis(2500);
 const ENGINE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    #[default]
+    Meeting,
+    Notetaker,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartRequest {
@@ -44,6 +52,8 @@ pub struct StartRequest {
     #[serde(default)]
     pub live: bool,
     pub started_at: u64,
+    #[serde(default)]
+    pub owner: Owner,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +77,7 @@ pub struct Status {
     pub error_kind: Option<String>,
     pub levels: Vec<f64>,
     pub mirror_ok: bool,
+    pub owner: Owner,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Diagnostics>,
 }
@@ -92,6 +103,7 @@ struct Shared {
 
 struct Session {
     meeting_id: String,
+    owner: Owner,
     shared: Arc<Shared>,
     capture: Option<Capture>,
     done: mpsc::Receiver<()>,
@@ -130,7 +142,7 @@ fn run(shared: Arc<Shared>, done: mpsc::Sender<()>) {
     let _ = done.send(());
 }
 
-fn status_of(meeting_id: &str, shared: &Shared, diagnostics: bool) -> Status {
+fn status_of(meeting_id: &str, owner: Owner, shared: &Shared, diagnostics: bool) -> Status {
     let engine = lock(&shared.engine);
     let (error, error_kind) = if let Some(lost) = &engine.source_lost {
         (Some(lost.clone()), Some("source".to_string()))
@@ -156,6 +168,7 @@ fn status_of(meeting_id: &str, shared: &Shared, diagnostics: bool) -> Status {
         error_kind,
         levels: engine.levels(),
         mirror_ok: engine.store.mirror_ok,
+        owner,
         diagnostics: diagnostics.then(|| engine.diagnostics()),
     }
 }
@@ -214,7 +227,7 @@ pub fn start(store_root: &std::path::Path, req: StartRequest) -> Result<StartRep
         .name("lt-recorder".into())
         .spawn(move || run(worker, done_tx))
         .map_err(|e| format!("Could not start the recorder: {e}"))?;
-    *lock(session()) = Some(Session { meeting_id: req.meeting_id, shared, capture: Some(capture), done: done_rx });
+    *lock(session()) = Some(Session { meeting_id: req.meeting_id, owner: req.owner, shared, capture: Some(capture), done: done_rx });
     Ok(StartReply { mime_type: MIME_TYPE.into(), inputs: names })
 }
 
@@ -258,6 +271,11 @@ pub fn is_recording() -> bool {
     lock(session()).is_some()
 }
 
+/// Which subsystem owns the active recording, if any.
+pub fn owner() -> Option<Owner> {
+    lock(session()).as_ref().map(|s| s.owner)
+}
+
 /// Stop and save a running recording when the app quits.
 pub fn shutdown() {
     let _ = stop();
@@ -287,9 +305,9 @@ pub fn retry() -> bool {
 }
 
 pub fn status(diagnostics: bool) -> Status {
-    let current = lock(session()).as_ref().map(|s| (s.meeting_id.clone(), s.shared.clone()));
+    let current = lock(session()).as_ref().map(|s| (s.meeting_id.clone(), s.owner, s.shared.clone()));
     match current {
-        Some((id, shared)) => status_of(&id, &shared, diagnostics),
+        Some((id, owner, shared)) => status_of(&id, owner, &shared, diagnostics),
         None => Status { state: "idle".into(), ..Default::default() },
     }
 }
@@ -370,13 +388,14 @@ mod tests {
                 mirror_path: Some(root.join("docs/Meeting-m1/audio.ogg")),
                 live: true,
                 started_at: 1,
+                owner: Owner::Meeting,
             },
         )
         .unwrap();
         eprintln!("inputs: {:?}", reply.inputs);
         assert!(start(&root.join("rec"), StartRequest {
             meeting_id: "m2".into(), mode: "speaker".into(), microphone: None, output: None,
-            mirror_path: None, live: false, started_at: 2,
+            mirror_path: None, live: false, started_at: 2, owner: Owner::Meeting,
         }).is_err(), "one recording at a time");
         std::thread::sleep(Duration::from_millis(1500));
         let current = lock(session()).as_ref().map(|s| s.shared.clone()).unwrap();
@@ -384,7 +403,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1000));
         set_paused(false).unwrap();
         std::thread::sleep(Duration::from_millis(1500));
-        let status = status_of("m1", &current, true);
+        let status = status_of("m1", Owner::Meeting, &current, true);
         eprintln!("status: {} {} ms, levels {:?}", status.state, status.elapsed_ms, status.levels);
         eprintln!("delivered/gap-filled: {:?}", lock(&current.engine).input_counts());
         let t0 = Instant::now();

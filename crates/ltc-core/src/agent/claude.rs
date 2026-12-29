@@ -244,7 +244,7 @@ fn is_launcher(bin: &Path) -> bool {
 
 fn find() -> Option<PathBuf> {
     choose(std::env::var_os("CLAUDE_BIN"), || {
-        crate::summary::claude_code::find_claude().map(runnable)
+        crate::summary::CliAgent::Claude.discover().map(runnable)
     })
 }
 

@@ -37,6 +37,7 @@ mod tests {
                 "ltc-core/src/asr.rs",            // model download (models.download, a click)
                 "ltc-core/src/calendar.rs",       // the calendar the user configured
                 "ltc-core/src/gitlab.rs",         // the GitLab instance the user configured (gitlab.*)
+                "ltc-core/src/google.rs",         // Google OAuth, Google Calendar and Gmail (google.*, calendar.*, gmail.*)
                 "ltc-core/src/summary/mod.rs",    // the AI assistant the user configured (summary.*)
             ]
         );

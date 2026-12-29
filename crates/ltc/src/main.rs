@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 mod api;
 mod autostart;
+mod notetaker;
 mod output;
 mod record;
 mod service;
@@ -83,6 +84,11 @@ enum Cmd {
     Record {
         #[command(subcommand)]
         command: record::RecordCmd,
+    },
+    /// Notetaker (Mind Flow): quick voice capture and comprehensive transcripts.
+    Notetaker {
+        #[command(subcommand)]
+        command: notetaker::NotetakerCmd,
     },
     /// Transcribe a meeting in the core; in a terminal, follow the progress.
     Transcribe {
@@ -353,6 +359,7 @@ fn check_offline(command: &Cmd) -> Result<(), CliError> {
         Cmd::Models { command: ModelsCmd::Other(w) } => generated("models", w),
         Cmd::Settings { command: SettingsCmd::Other(w) } => generated("settings", w),
         Cmd::Record { command: record::RecordCmd::Other(w) } => generated("record", w),
+        Cmd::Notetaker { command: notetaker::NotetakerCmd::Other(w) } => generated("notetaker", w),
         Cmd::Api { method: Some(m), args } => api::params_from_args(m, args).map(|_| ()),
         _ => Ok(()),
     }
@@ -433,6 +440,7 @@ async fn run_with(client: &Client, command: Cmd, json_out: bool) -> Result<(), C
             }
         }
         Cmd::Record { command } => record::record(client, command, json_out).await?,
+        Cmd::Notetaker { command } => notetaker::run(client, command, json_out).await?,
         Cmd::Transcribe { id, model, language, detach } => record::transcribe(client, id, model, language, detach, json_out).await?,
         Cmd::Summarize { id } => {
             let v = client.call("summary.run", json!({ "meetingId": id })).await?;
@@ -575,6 +583,8 @@ mod tests {
         assert!(offline(&["gitlab", "upload", "--meeting-id", "m1", "--bogus", "1"]).is_err());
         assert!(offline(&["models", "nope"]).is_err());
         assert!(offline(&["record", "nope"]).is_err());
+        assert!(offline(&["notetaker", "nope"]).is_err());
+        assert!(offline(&["notetaker", "rename", "--id", "n1", "--title", "t"]).is_ok());
         assert!(offline(&["api", "nope.nope"]).is_err());
         assert!(offline(&["gitlab", "upload", "--meeting-id", "m1"]).is_ok());
         assert!(offline(&["models", "progress", "--name", "base"]).is_ok());

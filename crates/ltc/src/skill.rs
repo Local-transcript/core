@@ -36,7 +36,7 @@ same API: anything the app can do, you can do here.
   automatically after Stop/transcription and after notes change (event `obsidian.written`). A
   note edited by hand is never overwritten: the new text goes to `<name> (app copy).md`.
 - `ltc summarize <id>`: TL;DR, key points, action items with the AI assistant in
-  setting `llm-config` (`{preset: ollama|openai|openwebui|anthropic|custom|opencode|claude,
+  setting `llm-config` (`{preset: ollama|openai|openwebui|anthropic|custom|opencode|claude|antigravity|codex,
   baseUrl, completionsPath, apiKey, model, extract?, language?, instructions?}`). It sends
   the transcript to that endpoint (local Ollama stays on the machine); every request is
   logged in setting `network-log` and as a `network.request` event. Ask before sending.

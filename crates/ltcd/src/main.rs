@@ -24,6 +24,17 @@ fn log(message: impl AsRef<str>) {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--mcp-look") {
+        let Some(socket) = args.get(pos + 1) else {
+            log("--mcp-look requires a socket path");
+            std::process::exit(1);
+        };
+        if let Err(e) = ltc_core::run_mcp_look_bridge(std::path::Path::new(socket)) {
+            log(e);
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ltcd {}", ltc_core::core::VERSION);
         return;

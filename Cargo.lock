@@ -1565,6 +1565,7 @@ version = "0.4.0"
 dependencies = [
  "ltc-core",
  "ltc-protocol",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",

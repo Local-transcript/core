@@ -105,6 +105,39 @@ pub static METHODS: &[Method] = &[
     m("recording.monitorStop", "Release the monitored inputs.", &[], "null"),
     Method { binary_in: true, binary_out: true, ..m("audio.decode", "Decode Ogg Opus (binary part) to mono s16le PCM.", &[o("rate", "integer", "8000 | 12000 | 16000 (default) | 24000 | 48000")], "{bytes}") },
     Method { binary_out: true, ..m("audio.pcm", "A meeting's recording decoded to mono s16le PCM (Ogg Opus recordings).", &[p("meetingId", "string", "meeting id"), o("rate", "integer", "8000 | 12000 | 16000 (default) | 24000 | 48000")], "{bytes, sampleRate}") },
+    // --- notetaker (Mind Flow: dedicated voice capture & comprehensive transcript)
+    m("notetaker.status", "Active Mind Flow capture (if any) and session ids currently transcribing or preparing.", &[], "{active: {id, title, phase, mode, startedAt, elapsedMs, levels} | null, processingIds: string[]}"),
+    m(
+        "notetaker.start",
+        "Start a Mind Flow recording. Refused with BUSY while a meeting or another Mind Flow is recording.",
+        &[
+            o("mode", "string", "speaker (default, microphone) | device | dual"),
+            o("title", "string", "session title (default: Mind Flow YYYY-MM-DD HH:MM)"),
+            o("microphone", "string", "microphone id or name"),
+            o("output", "string", "output to record system sound from"),
+        ],
+        "{id, title, phase, inputs}",
+    ),
+    m("notetaker.stop", "Stop the active Mind Flow recording and transcribe + prepare it in the background.", &[], "{id, phase, durationMs}"),
+    m(
+        "notetaker.toggle",
+        "Atomically start Mind Flow when idle, or stop it when recording/paused. Refused with BUSY while a meeting is recording.",
+        &[
+            o("mode", "string", "speaker (default) | device | dual"),
+            o("title", "string", "session title when starting"),
+            o("microphone", "string", "microphone id or name"),
+            o("output", "string", "output to record system sound from"),
+        ],
+        "{action: started|stopped, id, phase, title?, inputs?, durationMs?}",
+    ),
+    m("notetaker.pause", "Pause the running Mind Flow recording.", &[], "null"),
+    m("notetaker.resume", "Resume the paused Mind Flow recording.", &[], "null"),
+    m("notetaker.list", "Mind Flow sessions, newest first.", &[o("limit", "integer", "at most this many"), o("query", "string", "match title, transcript markdown or segments (case-insensitive)")], "NotetakerNote[]"),
+    m("notetaker.get", "One Mind Flow session with its raw transcript segments.", &[p("id", "string", "session id")], "{note, segments}"),
+    m("notetaker.rename", "Rename a Mind Flow session.", &[p("id", "string", "session id"), p("title", "string", "new title")], "null"),
+    m("notetaker.prepare", "Re-run transcription (if needed) and comprehensive transcript preparation in the background.", &[p("id", "string", "session id"), o("fallback", "boolean", "skip LLM and use clean paragraph formatting")], "{id, phase}"),
+    m("notetaker.exportObsidian", "Export a Mind Flow session to the configured Obsidian vault.", &[p("id", "string", "session id")], "{path: string | null, status: written|side-copy|unchanged|off}"),
+    m("notetaker.delete", "Delete a Mind Flow session, its segments and its audio. Refused (RECORDING_ACTIVE) while active or processing.", &[p("id", "string", "session id")], "null"),
     // --- transcription (whole meetings, in the core) -------------------------
     m(
         "transcription.start",
@@ -123,16 +156,21 @@ pub static METHODS: &[Method] = &[
         "summary.run",
         "Summarize a transcribed meeting with the AI assistant from settings `llm-config` (sends the transcript to that endpoint; logged as `network.request`). Saves it as the meeting's summary.",
         &[p("meetingId", "string", "meeting id"), o("config", "object", "use this LlmConfig instead of the saved one")],
-        "{text, keyPoints, actionItems, decisions?, openQuestions?, model, createdAt, sessionId?}",
+        "{text, keyPoints, actionItems, decisions?, openQuestions?, model, createdAt, sessionId?, sessionProvider?}",
     ),
     m(
         "summary.text",
         "Summarize a given transcript without saving anything (previews).",
         &[p("transcript", "string", "transcript Markdown"), o("title", "string", "meeting title"), o("config", "object", "LlmConfig (default: the saved one)")],
-        "{summary, keyPoints, actionItems, decisions?, openQuestions?, sessionId?}",
+        "{summary, keyPoints, actionItems, decisions?, openQuestions?, sessionId?, sessionProvider?}",
     ),
-    m("summary.test", "Check the AI assistant connection with a one-word prompt.", &[o("config", "object", "LlmConfig to test (default: the saved one)")], "{models}"),
-    m("summary.agents", "Whether the OpenCode and Claude Code CLIs are installed (versions, models).", &[], "{opencode, claude}"),
+    m("summary.test", "Check the AI assistant connection (a one-word prompt for HTTP presets, or version and model list for local CLI agents).", &[o("config", "object", "LlmConfig to test (default: the saved one)")], "{models}"),
+    m(
+        "summary.agents",
+        "Whether local CLI agents (OpenCode, Claude Code, Antigravity, Codex) are installed (versions, models).",
+        &[o("agent", "string", "probe only this agent: opencode | claude | antigravity | codex")],
+        "{opencode?, claude?, antigravity?, codex?}",
+    ),
     // --- export + meeting folders ------------------------------------------
     Method {
         name: "export.meeting",
@@ -262,7 +300,7 @@ pub static METHODS: &[Method] = &[
     m("diarize.progress", "Speaker detection progress.", &[], "{…}"),
     m("diarize.cancel", "Cancel speaker detection.", &[], "null"),
     // --- calendar -----------------------------------------------------------
-    m("calendar.config", "The active (or `provider`'s) calendar config, secrets masked, and what is missing.", &[o("provider", "string", "caldav | graph | ews")], "CalendarConfig & {problem}"),
+    m("calendar.config", "The active (or `provider`'s) calendar config, secrets masked, and what is missing.", &[o("provider", "string", "caldav | graph | ews | google")], "CalendarConfig & {problem}"),
     m(
         "calendar.draft",
         "The event draft for a summary action item (`item`, its line) or for the whole summary.",
@@ -277,20 +315,53 @@ pub static METHODS: &[Method] = &[
             o("draft", "object", "{title, startIso, endIso, description, location, attendees?} (local times)"),
             o("item", "string", "the action item line it schedules"),
             o("calendarUrl", "string", "CalDAV: another calendar of the account"),
-            o("timeZone", "string", "IANA zone for Graph (default: the system's)"),
+            o("timeZone", "string", "IANA zone for Graph or Google (default: the system's)"),
             o("config", "object", "CalendarConfig fields over the saved one (setting `calendar-config`)"),
         ],
         "{provider, record}",
     ),
     m(
         "calendar.list",
-        "The calendar server's events in [start, end), as the server sent them (CalDAV multistatus / Graph JSON / EWS XML).",
+        "The calendar server's events in [start, end), as the server sent them (CalDAV multistatus / Graph JSON / EWS XML / Google JSON).",
         &[p("start", "integer", "ms since the epoch"), p("end", "integer", "ms since the epoch"), o("config", "object", "CalendarConfig fields over the saved one (setting `calendar-config`)")],
         "{provider, raw}",
     ),
-    m("calendar.test", "Check calendar credentials (creates nothing).", &[p("request", "object", "CalendarTestRequest")], "{ok, message}"),
+    m("calendar.test", "Check calendar credentials (creates nothing).", &[p("request", "object", "CalendarTestRequest")], "{ok, message} | {ok, summary}"),
     m("calendar.send", "Send one calendar request (create an event or list a range).", &[p("request", "object", "CalendarCreateRequest")], "{status, body}"),
     m("calendar.probe", "One discovery request against a calendar server.", &[p("request", "object", "ProbeRequest")], "ProbeResponse"),
+    // --- Google OAuth + Gmail -----------------------------------------------
+    m("google.status", "Google account connection state (tokens are never returned).", &[], "GoogleStatus"),
+    m("google.setClient", "Save the Google OAuth desktop client ID and optional client secret.", &[p("clientId", "string", "OAuth 2.0 client ID"), o("clientSecret", "string", "optional OAuth 2.0 client secret")], "GoogleStatus"),
+    m("google.authStart", "Start a loopback OAuth 2.0 + PKCE sign-in flow with Google.", &[o("scopes", "array", "calendar | gmail (default: both)")], "{authUrl, state}"),
+    m("google.authCancel", "Cancel an in-progress Google sign-in flow.", &[], "{cancelled}"),
+    m("google.disconnect", "Disconnect the Google account and optionally revoke its token.", &[o("revoke", "boolean", "revoke the token at Google (default true)")], "GoogleStatus"),
+    m("gmail.draft", "Build a default plain-text email draft for a meeting.", &[p("meetingId", "string", "meeting id")], "{to, cc, subject, body}"),
+    m(
+        "gmail.createDraft",
+        "Create a draft in Gmail for a meeting and record it on the meeting.",
+        &[
+            p("meetingId", "string", "meeting id"),
+            o("draft", "object", "{to, cc?, subject, body}"),
+            o("to", "array", "recipient emails"),
+            o("cc", "array", "CC emails"),
+            o("subject", "string", "email subject"),
+            o("body", "string", "plain-text body"),
+        ],
+        "{record: GmailMessageRecord}",
+    ),
+    m(
+        "gmail.send",
+        "Send an email via Gmail for a meeting and record it on the meeting.",
+        &[
+            p("meetingId", "string", "meeting id"),
+            o("draft", "object", "{to, cc?, subject, body}"),
+            o("to", "array", "recipient emails (required here or in draft)"),
+            o("cc", "array", "CC emails"),
+            o("subject", "string", "email subject (required here or in draft)"),
+            o("body", "string", "plain-text body (required here or in draft)"),
+        ],
+        "{record: GmailMessageRecord}",
+    ),
 ];
 
 /// Events a subscriber can receive. Each has `type` plus the fields listed.
@@ -304,6 +375,8 @@ pub static EVENTS: &[(&str, &str)] = &[
     ("core.stopping", "{}: the core is shutting down"),
     ("look.changed", "{rev}: the look, or the list of saved looks, changed (read look.get)"),
     ("meeting.changed", "{id, change: created|updated|deleted|transcript|notes}"),
+    ("notetaker.state", "{id, phase: recording|paused|stopping|transcribing|preparing|ready|failed, error?}"),
+    ("notetaker.changed", "{id, change: created|updated|deleted}"),
     ("obsidian.written", "{meetingId, path, status: written|side-copy|failed, error?}: an automatic Obsidian write finished"),
     ("meeting.notes", "{meetingId, version}: the notes of a meeting were saved"),
     ("settings.changed", "{key}"),
@@ -312,6 +385,7 @@ pub static EVENTS: &[(&str, &str)] = &[
     ("recording.levels", "{meetingId, state, elapsedMs, levels (dBFS per input), chunks, unsavedChunks}: 4 times a second while recording"),
     ("live.segment", "{id, meetingId, sequence, startMs, endMs, text}: one transcribed utterance while recording"),
     ("live.state", "the live.status snapshot, on every change"),
+    ("google.changed", "the google.status result after authStart, callback completion/failure/timeout, authCancel, setClient, or disconnect"),
     ("job.progress", "{job: transcription|diarize|live|summary, meetingId?, stage: queued|loading-model|decoding-audio|transcribing|saving|done|failed|cancelled, percent?, error?}"),
 ];
 

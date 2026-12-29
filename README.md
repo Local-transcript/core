@@ -81,10 +81,23 @@ Override with `LTC_DATA_DIR`, `LTC_MODELS_DIR`, `LTC_SOCKET`, `WHISPER_CLI_PATH`
 Nothing leaves the computer unless you set it up: model downloads (Hugging Face)
 and the calendar server you configure. No telemetry, no accounts.
 
-Calendar, GitLab and summary requests are noted in the network log before they
-go out, and refused if the entry cannot be written (a server on this computer is
-used either way). Model downloads carry nothing of yours and are not held up;
-`ltc models download` leaves no entry.
+Calendar, GitLab, Google (OAuth, Google Calendar, Gmail) and summary requests
+are noted in the network log before they go out, and refused if the entry cannot
+be written (a server on this computer is used either way). Google integration is
+off until you configure an OAuth desktop client and sign in (`google.authStart`):
+sign-in uses a temporary loopback listener on `127.0.0.1` with PKCE, exchanges
+and refreshes tokens at `oauth2.googleapis.com` (and optionally reads your email
+address from `openidconnect.googleapis.com`), and stores tokens encrypted in
+`settings.enc` without ever exposing them over IPC. Google Calendar
+(`www.googleapis.com`) and Gmail (`gmail.googleapis.com`) requests only run when
+you trigger them (test, list, create event, create draft, or send). Summary and
+Fill in notes presets can also run a local CLI
+agent you already signed in to: OpenCode (provider chosen by OpenCode), Claude
+Code (`api.anthropic.com`), Antigravity (`antigravity.google`), or Codex
+(`api.openai.com`). Listing Antigravity models (`summary.agents` for
+`antigravity`, or `summary.test`) runs `agy models`, which contacts
+`antigravity.google` and is noted in the network log. Model downloads carry
+nothing of yours and are not held up; `ltc models download` leaves no entry.
 
 **Agent chat** (`agent.*`) is off until you connect your own Claude Code
 (`ltc agent connect`). Then each message you send goes to Anthropic through your

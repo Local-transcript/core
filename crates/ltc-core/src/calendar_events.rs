@@ -17,13 +17,14 @@ use crate::actions::{action_items_of, parse_action_item, ActionItem};
 use crate::calendar::CalendarCreateRequest;
 use crate::core::Core;
 use crate::db;
+use crate::google::{GoogleScope, HttpMethod};
 
 pub const DEFAULT_GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CalendarConfig {
-    /// caldav | graph | ews
+    /// caldav | graph | ews | google
     pub provider: String,
     pub server_url: String,
     pub protocol: String,
@@ -32,6 +33,8 @@ pub struct CalendarConfig {
     pub password: String,
     pub token: String,
     pub calendar_url: String,
+    #[serde(default)]
+    pub calendar_id: String,
     pub use_ntlm: bool,
 }
 
@@ -46,13 +49,19 @@ impl Default for CalendarConfig {
             password: String::new(),
             token: String::new(),
             calendar_url: String::new(),
+            calendar_id: String::new(),
             use_ntlm: true,
         }
     }
 }
 
 fn is_provider(p: &str) -> bool {
-    matches!(p, "caldav" | "graph" | "ews")
+    matches!(p, "caldav" | "graph" | "ews" | "google")
+}
+
+fn effective_calendar_id(c: &CalendarConfig) -> &str {
+    let trimmed = c.calendar_id.trim();
+    if trimmed.is_empty() { "primary" } else { trimmed }
 }
 
 /// The active provider's config from setting `calendar-config` (the
@@ -107,6 +116,9 @@ pub fn effective_server_url(c: &CalendarConfig) -> String {
 }
 
 pub fn validate(c: &CalendarConfig) -> Option<String> {
+    if c.provider == "google" {
+        return None;
+    }
     let port = c.port.trim();
     if !port.is_empty() && !(port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())) {
         return Some("Port must be a number (1–65535).".into());
@@ -354,6 +366,32 @@ pub fn build_graph_event(d: &EventDraft, time_zone: &str) -> String {
     ev.to_string()
 }
 
+fn google_date_time(iso: &str) -> String {
+    let trimmed = iso.trim();
+    if trimmed.len() == 16 && trimmed.as_bytes().get(10) == Some(&b'T') {
+        format!("{trimmed}:00")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn build_google_event(d: &EventDraft, time_zone: &str) -> Value {
+    let mut ev = json!({
+        "summary": d.title,
+        "description": d.description,
+        "start": { "dateTime": google_date_time(&d.start_iso), "timeZone": time_zone },
+        "end": { "dateTime": google_date_time(&d.end_iso), "timeZone": time_zone },
+    });
+    if !d.location.is_empty() {
+        ev["location"] = json!(d.location);
+    }
+    let attendees = parse_attendees(&d.attendees.join(","));
+    if !attendees.is_empty() {
+        ev["attendees"] = attendees.iter().map(|a| json!({ "email": a })).collect();
+    }
+    ev
+}
+
 fn xml_esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -571,8 +609,48 @@ impl Core {
                         v[k] = json!("••••");
                     }
                 }
-                v["problem"] = json!(validate(&c));
+                let problem = if c.provider == "google" {
+                    if self.google_has_scope(GoogleScope::Calendar).await {
+                        None
+                    } else {
+                        Some("Connect your Google account with Calendar access in Settings.".to_string())
+                    }
+                } else {
+                    validate(&c)
+                };
+                v["problem"] = json!(problem);
                 Ok(v)
+            }
+            "calendar.test" => {
+                let c = self.calendar_config(&params).await;
+                let cal_id = params["request"]["calendarId"]
+                    .as_str()
+                    .or_else(|| params["config"]["calendarId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| effective_calendar_id(&c));
+                let encoded_id = crate::gitlab::encode(cal_id);
+                let url = format!("{}/calendars/{encoded_id}", self.google_calendar_api_base().trim_end_matches('/'));
+                let resp = self
+                    .google_request(
+                        GoogleScope::Calendar,
+                        HttpMethod::GET,
+                        &url,
+                        None,
+                        "Tested the Google Calendar connection",
+                        "Google Calendar metadata check",
+                    )
+                    .await?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(failed(format!("Google Calendar test failed (HTTP {}).", resp.status)));
+                }
+                let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+                let summary = parsed
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| cal_id.to_string());
+                Ok(json!({ "ok": true, "summary": summary }))
             }
             "calendar.draft" => {
                 let m = self.meeting(&text("meetingId").ok_or_else(|| failed("meetingId is required"))?).await?;
@@ -602,17 +680,46 @@ impl Core {
                 };
                 let uid = event_uid(&id, created_at);
                 let tz = text("timeZone").unwrap_or_else(system_time_zone);
-                let n = draft.attendees.len();
+                let attendees = parse_attendees(&draft.attendees.join(","));
+                let n = attendees.len();
                 let sent = format!("Event title, time, description{}", if n > 0 { format!(", {n} invitee e-mail{}", if n == 1 { "" } else { "s" }) } else { String::new() });
-                let request = create_request(&c, &draft, &uid, &tz);
-                self.note_first(&request.endpoint, &format!("Added \"{}\" to the calendar", draft.title), &sent).await?;
-                self.send_calendar(request).await?;
                 let mut record = json!({ "uid": uid, "provider": c.provider, "title": draft.title, "startIso": draft.start_iso, "createdAt": created_at });
+                if c.provider == "google" {
+                    let cal_id = crate::gitlab::encode(effective_calendar_id(&c));
+                    let send_updates = if attendees.is_empty() { "none" } else { "all" };
+                    let url = format!("{}/calendars/{cal_id}/events?sendUpdates={send_updates}", self.google_calendar_api_base().trim_end_matches('/'));
+                    let payload = build_google_event(&draft, &tz);
+                    let resp = self
+                        .google_request(
+                            GoogleScope::Calendar,
+                            HttpMethod::POST,
+                            &url,
+                            Some(&payload),
+                            &format!("Added \"{}\" to Google Calendar", draft.title),
+                            &sent,
+                        )
+                        .await?;
+                    if !(200..300).contains(&resp.status) {
+                        return Err(failed(format!("Google Calendar createEvent failed (HTTP {}).", resp.status)));
+                    }
+                    if let Ok(body_json) = serde_json::from_str::<Value>(&resp.body) {
+                        if let Some(eid) = body_json.get("id").and_then(Value::as_str) {
+                            record["eventId"] = json!(eid);
+                        }
+                        if let Some(link) = body_json.get("htmlLink").and_then(Value::as_str) {
+                            record["webUrl"] = json!(link);
+                        }
+                    }
+                } else {
+                    let request = create_request(&c, &draft, &uid, &tz);
+                    self.note_first(&request.endpoint, &format!("Added \"{}\" to the calendar", draft.title), &sent).await?;
+                    self.send_calendar(request).await?;
+                }
                 if let Some(i) = &item {
                     record["item"] = json!(i);
                 }
                 if n > 0 {
-                    record["attendees"] = json!(draft.attendees);
+                    record["attendees"] = json!(attendees);
                 }
                 let (dir, mid, rec, provider) = (self.ctx.user_dir.clone(), id.clone(), record.clone(), c.provider.clone());
                 let _ = tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -638,6 +745,30 @@ impl Core {
                     return Err(failed(p));
                 }
                 let (start, end) = (params["start"].as_i64().ok_or_else(|| failed("start (ms) is required"))?, params["end"].as_i64().ok_or_else(|| failed("end (ms) is required"))?);
+                if c.provider == "google" {
+                    let cal_id = crate::gitlab::encode(effective_calendar_id(&c));
+                    let iso = |ms: i64| crate::gitlab::encode(&utc_of(ms).format("%Y-%m-%dT%H:%M:%SZ").to_string());
+                    let url = format!(
+                        "{}/calendars/{cal_id}/events?singleEvents=true&orderBy=startTime&timeMin={}&timeMax={}&maxResults=250",
+                        self.google_calendar_api_base().trim_end_matches('/'),
+                        iso(start),
+                        iso(end)
+                    );
+                    let resp = self
+                        .google_request(
+                            GoogleScope::Calendar,
+                            HttpMethod::GET,
+                            &url,
+                            None,
+                            "Listed Google Calendar events",
+                            "Account + date range",
+                        )
+                        .await?;
+                    if !(200..300).contains(&resp.status) {
+                        return Err(failed(format!("Google Calendar list failed (HTTP {}).", resp.status)));
+                    }
+                    return Ok(json!({ "provider": "google", "raw": resp.body }));
+                }
                 let request = fetch_request(&c, start, end);
                 self.note_first(&request.endpoint, "Listed calendar events", "Account + date range").await?;
                 let raw = self.send_calendar(request).await?;
@@ -769,5 +900,147 @@ mod tests {
         assert_eq!(stored["calendarEvent"]["provider"], "caldav");
         let log = &crate::settings::load(root.path(), &core.engine.config.secret_key)["network-log"];
         assert!(log.as_str().unwrap().contains("Added \\\"send it\\\" to the calendar"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn google_calendar_test_create_and_list_round_trip() {
+        use std::io::{Read, Write};
+        use crate::google::{GoogleAuthRecord, TestGoogleEndpoints, GOOGLE_AUTH_KEY};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let server = std::thread::spawn(move || {
+            let mut reqs = Vec::new();
+            let read_req = |s: &mut std::net::TcpStream| {
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut buf = vec![0u8; 65536];
+                let mut got = Vec::new();
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got);
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len: usize = text[..h]
+                            .lines()
+                            .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if got.len() >= h + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                String::from_utf8_lossy(&got).to_string()
+            };
+
+            let (mut s, _) = listener.accept().unwrap();
+            reqs.push(read_req(&mut s));
+            let body = r#"{"id":"primary","summary":"Team Calendar"}"#;
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+
+            let (mut s, _) = listener.accept().unwrap();
+            reqs.push(read_req(&mut s));
+            let body = r#"{"id":"evt-99","htmlLink":"https://calendar.google.com/event?eid=99"}"#;
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+
+            let (mut s, _) = listener.accept().unwrap();
+            reqs.push(read_req(&mut s));
+            let body = r#"{"items":[{"id":"evt-99","summary":"Follow-up"}]}"#;
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+
+            reqs
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(crate::core::CoreConfig {
+            data_dir: root.path().into(),
+            models_dir: None,
+            whisper_cli: None,
+            diarize_dir: None,
+            mirror_dir: Some(root.path().join("folders")),
+            calendar_allowed_hosts: crate::core::all_hosts(),
+        })
+        .unwrap();
+        core.set_google_test_endpoints(TestGoogleEndpoints {
+            auth_url: format!("{base}/auth"),
+            token_url: format!("{base}/token"),
+            revoke_url: format!("{base}/revoke"),
+            userinfo_url: format!("{base}/userinfo"),
+            calendar_api_base: format!("{base}/calendar/v3"),
+            gmail_api_base: format!("{base}/gmail/v1"),
+            timeout: std::time::Duration::from_secs(10),
+        });
+
+        let (cfg_before, _) = core.call("calendar.config", json!({ "provider": "google" }), None).await.unwrap();
+        assert!(cfg_before["problem"].as_str().is_some());
+
+        let auth = GoogleAuthRecord {
+            client_id: "cid".into(),
+            access_token: Some("tok-cal".into()),
+            expires_at_ms: Some(crate::recording::now_ms() as i64 + 3_600_000),
+            email: Some("me@example.com".into()),
+            scopes: vec![GoogleScope::Calendar],
+            connected_at: Some(crate::recording::now_ms() as i64),
+            ..Default::default()
+        };
+        crate::settings::set(root.path(), &core.engine.config.secret_key, GOOGLE_AUTH_KEY, serde_json::to_value(auth).unwrap()).unwrap();
+
+        let (cfg_after, _) = core.call("calendar.config", json!({ "provider": "google" }), None).await.unwrap();
+        assert!(cfg_after["problem"].is_null());
+
+        let (tested, _) = core.call("calendar.test", json!({ "request": { "provider": "google" } }), None).await.unwrap();
+        assert_eq!(tested, json!({ "ok": true, "summary": "Team Calendar" }));
+
+        let started = Local.with_ymd_and_hms(2026, 10, 1, 10, 0, 0).unwrap().timestamp_millis();
+        db::put(
+            &mut db::open(root.path()).unwrap(),
+            "meetings",
+            &json!({ "id": "mg", "title": "Sync", "createdAt": 1, "startedAt": started, "summary": { "text": "Met.", "keyPoints": [], "actionItems": [] } }),
+        )
+        .unwrap();
+
+        let (created, _) = core
+            .call(
+                "calendar.createEvent",
+                json!({
+                    "meetingId": "mg",
+                    "draft": {
+                        "title": "Follow-up",
+                        "startIso": "2026-10-08T14:00",
+                        "endIso": "2026-10-08T14:30",
+                        "description": "Notes",
+                        "location": "Room 1",
+                        "attendees": ["anna@example.com"]
+                    },
+                    "timeZone": "Europe/Warsaw",
+                    "config": { "provider": "google" }
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["provider"], "google");
+        assert_eq!(created["record"]["eventId"], "evt-99");
+
+        let (listed, _) = core
+            .call("calendar.list", json!({ "start": 0, "end": 86_400_000, "config": { "provider": "google" } }), None)
+            .await
+            .unwrap();
+        assert_eq!(listed["provider"], "google");
+        assert!(listed["raw"].as_str().unwrap().contains("evt-99"));
+
+        let reqs = server.join().unwrap();
+        assert!(reqs[0].starts_with("GET /calendar/v3/calendars/primary "));
+        assert!(reqs[1].starts_with("POST /calendar/v3/calendars/primary/events?sendUpdates=all "));
+        assert!(reqs[1].contains("\"summary\":\"Follow-up\"") && reqs[1].contains("\"email\":\"anna@example.com\""));
+        assert!(reqs[2].starts_with("GET /calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=1970-01-01T00%3A00%3A00Z&timeMax=1970-01-02T00%3A00%3A00Z&maxResults=250 "));
+
+        let stored = db::get(&db::open(root.path()).unwrap(), "meetings", "mg").unwrap();
+        assert_eq!(stored["calendarEvent"]["provider"], "google");
+        assert_eq!(stored["calendarEvents"][0]["eventId"], "evt-99");
     }
 }

@@ -626,10 +626,11 @@ impl Core {
             return Err(RpcError::failed("This chat belongs to another agent. Start a new chat."));
         }
         if !chat.account.clone().unwrap_or_else(|| agent.earlier_account()).same(&account) {
-            return Err(RpcError::failed(
-                "This chat was started with another Claude account, so nothing was sent. Switch back to that \
+            return Err(RpcError::failed(format!(
+                "This chat was started with another {} account, so nothing was sent. Switch back to that \
                  account to continue it, or start a new chat.",
-            ));
+                agent.name()
+            )));
         }
         // The folder of an account can change; the newest one is kept.
         chat.account = Some(account.clone());
@@ -1216,7 +1217,7 @@ mod tests {
 
         *lock(&fake.account) = String::new();
         let refused = call(&core, "agent.send", json!({ "text": "again", "chatId": id })).await.unwrap_err();
-        assert!(refused.message.contains("another Claude account"), "{}", refused.message);
+        assert!(refused.message.contains("another Fake account"), "{}", refused.message);
         assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
         assert!(events.try_recv().is_err(), "nothing logged, no event");
         assert_eq!(std::fs::read(chat_file(core.data_dir(), id.as_str().unwrap())).unwrap(), saved);

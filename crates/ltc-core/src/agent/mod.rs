@@ -9,7 +9,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 mod actions;
+pub(crate) mod antigravity;
 pub(crate) mod claude;
+pub(crate) mod codex;
+pub(crate) mod look_tools;
+pub mod mcp;
 pub(crate) mod service;
 
 /// What an adapter found on this computer. Finding sends nothing anywhere.
@@ -132,5 +136,9 @@ pub(crate) trait Agent: Send + Sync {
 
 /// Every agent the core can connect.
 pub(crate) fn all() -> Vec<Arc<dyn Agent>> {
-    vec![Arc::new(claude::ClaudeCode)]
+    vec![
+        Arc::new(claude::ClaudeCode),
+        Arc::new(antigravity::AntigravityAgent),
+        Arc::new(codex::CodexAgent),
+    ]
 }

@@ -83,6 +83,10 @@ pub struct Core {
     pub(crate) host: Arc<crate::host::HostState>,
     /// The agent connection (`agent.*`); never part of `is_busy`.
     pub(crate) agent: crate::agent::service::Agents,
+    /// Notetaker (Mind Flow) active stop/pipeline state (included in `is_busy`).
+    pub(crate) notetaker: crate::notetaker::NotetakerState,
+    /// Google OAuth + API state (`google.*`, Google Calendar, Gmail).
+    pub(crate) google: crate::google::GoogleState,
 }
 
 /// Methods that make the core "busy" (shutdown { whenIdle } refuses).
@@ -109,6 +113,8 @@ impl Core {
         crate::recording::recover_unfinished(&ctx.user_dir)?;
         // Transcriptions the last core did not finish.
         crate::transcription::recover_interrupted(&ctx.user_dir)?;
+        // Notetaker (Mind Flow) sessions interrupted by a crash.
+        crate::notetaker::recover_interrupted(&ctx.user_dir)?;
         // Agent replies the last core did not finish.
         crate::agent::service::recover(&ctx.user_dir);
         let (events, _) = broadcast::channel(1024);
@@ -126,6 +132,8 @@ impl Core {
             live_sessions: Default::default(),
             host: Default::default(),
             agent: Default::default(),
+            notetaker: Default::default(),
+            google: Default::default(),
         }))
     }
 
@@ -147,7 +155,11 @@ impl Core {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::SeqCst) > 0 || self.saving.load(Ordering::SeqCst) > 0 || crate::recorder::is_recording() || self.transcriptions.any_running()
+        self.busy.load(Ordering::SeqCst) > 0
+            || self.saving.load(Ordering::SeqCst) > 0
+            || crate::recorder::is_recording()
+            || self.transcriptions.any_running()
+            || self.notetaker.any_active()
     }
 
     /// Run one API method.
@@ -203,17 +215,25 @@ impl Core {
 
             "settings.get" if params["withState"] == json!(true) && params.get("key").and_then(Value::as_str).is_none() => {
                 let (dir, key) = (self.ctx.user_dir.clone(), self.engine.config.secret_key);
-                let (values, readable) = blocking(move || Ok(crate::settings::load_with_state(&dir, &key))).await?;
+                let (mut values, readable) = blocking(move || Ok(crate::settings::load_with_state(&dir, &key))).await?;
+                values.remove(crate::google::GOOGLE_AUTH_KEY);
                 ok(json!({ "values": values, "readable": readable, "message": (!readable).then_some(crate::settings::CANNOT_READ) }))
             }
             "settings.get" => {
-                let all = self.engine_call("native_settings_load", json!({})).await?;
+                let mut all = self.engine_call("native_settings_load", json!({})).await?;
+                if let Some(obj) = all.as_object_mut() {
+                    obj.remove(crate::google::GOOGLE_AUTH_KEY);
+                }
                 match params.get("key").and_then(Value::as_str) {
+                    Some(key) if key == crate::google::GOOGLE_AUTH_KEY => ok(Value::Null),
                     Some(key) => ok(all.get(key).cloned().unwrap_or(Value::Null)),
                     None => ok(all),
                 }
             }
             "settings.set" => {
+                if params.get("key").and_then(Value::as_str) == Some(crate::google::GOOGLE_AUTH_KEY) {
+                    return Err(RpcError::failed("google-auth is managed by google.* methods and cannot be modified directly."));
+                }
                 let key = params["key"].clone();
                 self.engine_call("native_settings_set", params).await?;
                 self.emit("settings.changed", json!({ "key": key }));
@@ -363,11 +383,17 @@ impl Core {
             m if m.starts_with("summary.") => ok(self.summary(m, params).await?),
             m if m.starts_with("export.") || m.starts_with("mirror.") => self.export_methods(m, params).await,
             m if m.starts_with("gitlab.") => ok(self.gitlab(m, params).await?),
+            m if m.starts_with("google.") => ok(self.google_methods(m, params).await?),
+            m if m.starts_with("gmail.") => ok(self.gmail_methods(m, params).await?),
             m if m.starts_with("agent.") => ok(self.agent_methods(m, params).await?),
             m if m.starts_with("obsidian.") => ok(self.obsidian_methods(m, params).await?),
             m if m.starts_with("notes.") => ok(self.notes_methods(m, params).await?),
+            m if m.starts_with("notetaker.") => ok(self.notetaker_methods(m, params).await?),
             m if m.starts_with("look.") => ok(self.look_methods(m, params).await?),
             "live.status" | "live.stop" => ok(self.live_methods(method, params).await?),
+            "calendar.test" if params["request"]["provider"].as_str() == Some("google") => {
+                ok(self.calendar_events("calendar.test", params).await?)
+            }
             "calendar.test" | "calendar.probe" | "calendar.send" => {
                 self.note_calendar_request(method, &params).await?;
                 ok(self.engine_call(engine_command(method).unwrap_or_default(), params).await?)
@@ -541,7 +567,7 @@ mod tests {
         })
         .unwrap();
         // Side effects on the machine (sound devices, processes, downloads, shutdown).
-        let skip = ["core.shutdown", "events.subscribe", "audio.soundLogStart", "power.keepAwake", "migrate.importFiles", "recording.start", "recording.liveTake",
+        let skip = ["core.shutdown", "events.subscribe", "audio.soundLogStart", "power.keepAwake", "migrate.importFiles", "recording.start", "recording.liveTake", "notetaker.start", "notetaker.toggle",
             // Would run the installed agent's version and help checks.
             "agent.status", "agent.connect", "agent.disconnect"];
         for m in ltc_protocol::METHODS.iter().filter(|m| !skip.contains(&m.name) && m.params.iter().all(|p| !p.required) && !m.binary_in) {
@@ -559,7 +585,7 @@ mod tests {
             "recordings.read", "models.download", "diarize.run", "asr.transcribe", "migrate.scan", "migrate.importFiles",
         ];
         for m in ltc_protocol::METHODS {
-            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab.", "calendar.", "live.", "power.", "storage.", "agent.", "look.", "notes.", "obsidian."].iter().any(|p| m.name.starts_with(p));
+            let in_recording = ["recording.", "audio.", "transcription.", "summary.", "export.", "mirror.", "retention.", "gitlab.", "google.", "gmail.", "calendar.", "live.", "power.", "storage.", "agent.", "look.", "notes.", "notetaker.", "obsidian."].iter().any(|p| m.name.starts_with(p));
             assert!(handled_here.contains(&m.name) || in_recording || engine_command(m.name).is_some(), "{} has no handler", m.name);
         }
     }

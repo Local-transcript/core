@@ -985,7 +985,7 @@ fn use_account(core: &Core, id: &str, folder: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_chat_stays_with_its_account() {
-    const OTHER: &str = "This chat was started with another Claude account";
+    const OTHER: &str = "This chat was started with another Claude Code account";
     let mut core = omarchy();
     let client = core.start().await;
     call(&client, "agent.connect", json!({})).await;
@@ -1089,7 +1089,7 @@ async fn an_own_script_in_front_of_the_launcher_hides_no_account() {
     // Without the setting: the older chat is another account's, a new one is pinned.
     std::fs::remove_file(core.path("second/.claude.json")).unwrap();
     let refusal = refused(&client, "agent.send", json!({ "text": "hello", "chatId": older })).await;
-    assert!(refusal.starts_with("This chat was started with another Claude account"), "{refusal}");
+    assert!(refusal.starts_with("This chat was started with another Claude Code account"), "{refusal}");
     assert_eq!(core.prompts().len(), 1, "nothing sent");
     let (chat, reply) = send(&client, None, "hello").await;
     assert_eq!(finished(&client, &chat, &reply).await["state"], "done");

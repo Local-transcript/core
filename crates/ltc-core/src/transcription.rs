@@ -34,12 +34,20 @@ impl Transcriptions {
     }
 }
 
-struct Options {
-    model: Option<String>,
-    language: Option<String>,
+pub(crate) struct Options {
+    pub(crate) model: Option<String>,
+    pub(crate) language: Option<String>,
 }
 
-fn text(v: &Value) -> Option<String> {
+pub(crate) struct RawSegment {
+    pub(crate) sequence: usize,
+    pub(crate) start_ms: i64,
+    pub(crate) end_ms: i64,
+    pub(crate) text: String,
+    pub(crate) speaker: Option<&'static str>,
+}
+
+pub(crate) fn text(v: &Value) -> Option<String> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
@@ -161,14 +169,22 @@ impl Core {
         let _ = tokio::task::spawn_blocking(move || db::patch(&mut db::open(&dir)?, "meetings", &id, patch)).await;
     }
 
-    /// The whole run; returns the number of segments committed.
-    async fn run_transcription(self: &Arc<Self>, id: &str, opts: &Options, cancel: &AtomicBool) -> Result<usize, String> {
+    /// Table-agnostic ASR over `<store_root>/<id>/`: queues on `self.transcriptions.queue`,
+    /// decodes, preprocesses, chunks, and transcribes without touching `meetings` or `segments`.
+    pub(crate) async fn transcribe_audio_root(
+        self: &Arc<Self>,
+        store_root: &std::path::Path,
+        id: &str,
+        opts: &Options,
+        cancel: &AtomicBool,
+        progress: impl Fn(&str, f64),
+    ) -> Result<(Vec<RawSegment>, String), String> {
         let check = || if cancel.load(Ordering::SeqCst) { Err(CANCELLED.to_string()) } else { Ok(()) };
-        self.progress(id, "queued", 0.0, json!({}));
+        progress("queued", 0.0);
         let _turn = self.transcriptions.queue.lock().await;
         check()?;
 
-        self.progress(id, "loading-model", 0.0, json!({}));
+        progress("loading-model", 0.0);
         let engine = self.engine.clone();
         let status = tokio::task::spawn_blocking(move || asr::status(&engine)).await.map_err(|e| e.to_string())?;
         if !status.available {
@@ -176,11 +192,11 @@ impl Core {
         }
         let speech = pipeline::speech_mode(&status.backend);
         let model_label = opts.model.clone().or(status.recommended_model.clone()).unwrap_or_else(|| "default".into());
-        self.progress(id, "loading-model", 0.15, json!({}));
+        progress("loading-model", 0.15);
 
-        let dir = self.ctx.user_dir.clone();
+        let root_buf = store_root.to_path_buf();
         let mid = id.to_string();
-        let tracks = tokio::task::spawn_blocking(move || recordings::list(&dir, &mid)).await.map_err(|e| e.to_string())??;
+        let tracks = tokio::task::spawn_blocking(move || recordings::list_in(&root_buf, &mid)).await.map_err(|e| e.to_string())??;
         let tracks: Vec<_> = tracks.into_iter().filter(|t| !t.chunks.is_empty()).collect();
         if tracks.is_empty() {
             return Err("Recording audio not found".into());
@@ -190,9 +206,9 @@ impl Core {
         for (ti, track) in tracks.iter().enumerate() {
             check()?;
             let base = 0.15 + ti as f64 * span;
-            self.progress(id, "decoding-audio", base, json!({}));
-            let (dir, mid, name) = (self.ctx.user_dir.clone(), id.to_string(), track.track.clone());
-            let audio = tokio::task::spawn_blocking(move || decode_track(&dir, &mid, &name)).await.map_err(|e| e.to_string())??;
+            progress("decoding-audio", base);
+            let (root_buf, mid, name) = (store_root.to_path_buf(), id.to_string(), track.track.clone());
+            let audio = tokio::task::spawn_blocking(move || decode_track_in(&root_buf, &mid, &name)).await.map_err(|e| e.to_string())??;
             check()?;
 
             let pre = tokio::task::spawn_blocking(move || pipeline::preprocess(&audio)).await.map_err(|e| e.to_string())?;
@@ -212,7 +228,7 @@ impl Core {
             // Progress by audio actually sent: skipped silence costs nothing.
             let total: usize = payloads.iter().map(Vec::len).sum();
             let mut done = 0usize;
-            self.progress(id, "transcribing", base + span * 0.2, json!({}));
+            progress("transcribing", base + span * 0.2);
             for (chunk, payload) in chunks.iter().zip(payloads) {
                 check()?;
                 let sent = payload.len();
@@ -237,22 +253,47 @@ impl Core {
                 }
                 done += sent;
                 let r = if total > 0 { done as f64 / total as f64 } else { 1.0 };
-                self.progress(id, "transcribing", base + span * 0.2 + r * span * 0.8, json!({}));
+                progress("transcribing", base + span * 0.2 + r * span * 0.8);
             }
         }
 
         check()?;
-        self.progress(id, "saving", 0.95, json!({}));
+        progress("saving", 0.95);
         collected.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let segments: Vec<Value> = collected
+        let segments = collected
             .into_iter()
             .enumerate()
-            .map(|(i, (start, end, text, speaker))| {
+            .map(|(i, (start, end, text, speaker))| RawSegment {
+                sequence: i,
+                start_ms: start.round() as i64,
+                end_ms: end.round() as i64,
+                text,
+                speaker,
+            })
+            .collect();
+        Ok((segments, model_label))
+    }
+
+    /// The whole run; returns the number of segments committed.
+    async fn run_transcription(self: &Arc<Self>, id: &str, opts: &Options, cancel: &AtomicBool) -> Result<usize, String> {
+        let store_root = recordings::root(&self.ctx.user_dir);
+        let (raw, model_label) = self
+            .transcribe_audio_root(&store_root, id, opts, cancel, |stage, ratio| {
+                self.progress(id, stage, ratio, json!({}));
+            })
+            .await?;
+        let segments: Vec<Value> = raw
+            .into_iter()
+            .map(|seg| {
                 let mut s = json!({
-                    "id": format!("{id}-seg-{i}"), "meetingId": id, "sequence": i,
-                    "startMs": start.round() as i64, "endMs": end.round() as i64, "text": text,
+                    "id": format!("{id}-seg-{}", seg.sequence),
+                    "meetingId": id,
+                    "sequence": seg.sequence,
+                    "startMs": seg.start_ms,
+                    "endMs": seg.end_ms,
+                    "text": seg.text,
                 });
-                if let Some(sp) = speaker {
+                if let Some(sp) = seg.speaker {
                     s["speaker"] = json!(sp);
                 }
                 s
@@ -272,9 +313,9 @@ impl Core {
 }
 
 /// A track's audio as 16 kHz high-passed floats.
-fn decode_track(user_dir: &std::path::Path, meeting_id: &str, track: &str) -> Result<Vec<f32>, String> {
+fn decode_track_in(store_root: &std::path::Path, meeting_id: &str, track: &str) -> Result<Vec<f32>, String> {
     let mut data = Vec::new();
-    for p in recordings::track_paths(user_dir, meeting_id, track)? {
+    for p in recordings::track_paths_in(store_root, meeting_id, track)? {
         data.extend(std::fs::read(&p).map_err(|e| format!("Could not read {}: {e}", p.display()))?);
     }
     let pcm = crate::decode::decode_to_mono(&data, SAMPLE_RATE)?;

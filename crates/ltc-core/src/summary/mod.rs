@@ -1,18 +1,20 @@
 //! Meeting summaries: the AI assistant the user configured in Settings →
 //! Summaries (setting `llm-config`).
-// Ported from local-transcript-ui src/integrations/llm.ts and the summarize
-// flow of src/app/store.tsx.
 //
 // One OpenAI-compatible `POST {baseUrl}{completionsPath}` covers the HTTP
 // presets (OpenAI-compatible, Ollama, Open WebUI, Anthropic's compatible
-// endpoint, custom); `opencode` and `claude` run the user's own agent CLI.
+// endpoint, custom); `CliAgent` runs the user's own local agent CLI.
 //
 // Privacy: this deliberately sends the transcript to the configured
 // endpoint (local Ollama stays on the machine). Every request is recorded in
 // the network log (`netlog`).
-pub mod claude_code;
-pub mod opencode;
+mod antigravity;
+mod claude_code;
+mod cli;
+mod codex;
+mod opencode;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ltc_protocol::RpcError;
@@ -21,6 +23,192 @@ use serde_json::{json, Value};
 
 use crate::core::Core;
 use crate::db;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CliAgent {
+    Opencode,
+    Claude,
+    Antigravity,
+    Codex,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatus {
+    pub available: bool,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    pub models: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRef {
+    pub id: String,
+    pub provider: CliAgent,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummaryReply {
+    pub parsed: Parsed,
+    pub session: Option<SessionRef>,
+}
+
+pub(super) struct CliRequest<'a> {
+    pub model: &'a str,
+    pub system: &'a str,
+    pub instruction: &'a str,
+    pub transcript: &'a str,
+    pub title: &'a str,
+}
+
+#[derive(Debug)]
+pub(super) struct CliReply {
+    pub text: String,
+    pub session_id: Option<String>,
+}
+
+impl CliAgent {
+    pub const ALL: &'static [CliAgent] = &[
+        CliAgent::Opencode,
+        CliAgent::Claude,
+        CliAgent::Antigravity,
+        CliAgent::Codex,
+    ];
+
+    pub fn from_preset(preset: &str) -> Option<Self> {
+        match preset {
+            "opencode" => Some(Self::Opencode),
+            "claude" => Some(Self::Claude),
+            "antigravity" => Some(Self::Antigravity),
+            "codex" => Some(Self::Codex),
+            _ => None,
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Opencode => "opencode",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Opencode => "OpenCode",
+            Self::Claude => "Claude Code",
+            Self::Antigravity => "Antigravity",
+            Self::Codex => "Codex",
+        }
+    }
+
+    /// True when `status()` contacts an external service (e.g. `agy models` fetches from Google).
+    pub const fn probes_network(self) -> bool {
+        match self {
+            Self::Antigravity => true,
+            Self::Opencode | Self::Claude | Self::Codex => false,
+        }
+    }
+
+    pub fn discover(self) -> Option<PathBuf> {
+        match self {
+            Self::Opencode => opencode::discover(),
+            Self::Claude => claude_code::discover(),
+            Self::Antigravity => antigravity::discover(),
+            Self::Codex => codex::discover(),
+        }
+    }
+
+    /// Always non-empty so every CLI agent goes through `note_first`.
+    pub fn destination(self, model: &str) -> String {
+        match self {
+            Self::Claude => "api.anthropic.com (via Claude Code)".into(),
+            Self::Antigravity => "antigravity.google (via Antigravity)".into(),
+            Self::Codex => "api.openai.com (via Codex)".into(),
+            // Without a `provider/` in the name OpenCode chooses, and may still send.
+            Self::Opencode => match model.split_once('/') {
+                Some((p, _)) if !p.is_empty() => format!("{p} (via OpenCode)"),
+                _ => "the provider OpenCode chooses".into(),
+            },
+        }
+    }
+
+    pub const fn not_found_error(self) -> &'static str {
+        match self {
+            Self::Opencode => "OpenCode CLI not found. Install it from opencode.ai.",
+            Self::Claude => "Claude Code CLI not found. Install it from claude.com/claude-code and run `claude` once to log in.",
+            Self::Antigravity => "Antigravity CLI (`agy`) not found. Install it and sign in with `agy`.",
+            Self::Codex => "Codex CLI not found. Install `@openai/codex` and run `codex` once to sign in.",
+        }
+    }
+
+    pub fn status(self) -> AgentStatus {
+        match self {
+            Self::Opencode => opencode::status(),
+            Self::Claude => claude_code::status(),
+            Self::Antigravity => antigravity::status(),
+            Self::Codex => codex::status(),
+        }
+    }
+
+    pub fn test(self) -> Result<Vec<String>, String> {
+        let s = self.status();
+        if !s.available {
+            return Err(self.not_found_error().into());
+        }
+        if s.models.is_empty() {
+            if let Some(err) = s.error {
+                return Err(err);
+            }
+        }
+        Ok(s.models)
+    }
+
+    pub(super) fn run(self, req: &CliRequest<'_>) -> Result<CliReply, String> {
+        let model = req.model.trim();
+        if model.is_empty() {
+            return Err(format!("{} settings incomplete: model", self.display_name()));
+        }
+        let bin = self.discover().ok_or_else(|| self.not_found_error().to_string())?;
+        let reply = match self {
+            Self::Opencode => opencode::run(&bin, req)?,
+            Self::Claude => claude_code::run(&bin, req)?,
+            Self::Antigravity => antigravity::run(&bin, req)?,
+            Self::Codex => codex::run(&bin, req)?,
+        };
+        if reply.text.trim().is_empty() {
+            return Err(format!("{} returned an empty reply", self.display_name()));
+        }
+        Ok(reply)
+    }
+}
+
+fn probe_agents(targets: &[CliAgent]) -> Value {
+    let results: Vec<(&'static str, AgentStatus)> = if targets.len() <= 1 {
+        targets.iter().map(|&a| (a.id(), a.status())).collect()
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = targets
+                .iter()
+                .map(|&agent| s.spawn(move || (agent.id(), agent.status())))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("agent probe panicked"))
+                .collect()
+        })
+    };
+    let mut map = serde_json::Map::with_capacity(results.len());
+    for (id, status) in results {
+        map.insert(id.to_string(), json!(status));
+    }
+    Value::Object(map)
+}
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -73,8 +261,12 @@ impl LlmConfig {
         serde_json::from_value(v).unwrap_or_default()
     }
 
-    fn local_agent(&self) -> bool {
-        matches!(self.preset.as_str(), "opencode" | "claude")
+    pub fn cli_agent(&self) -> Option<CliAgent> {
+        CliAgent::from_preset(&self.preset)
+    }
+
+    pub fn local_agent(&self) -> bool {
+        self.cli_agent().is_some()
     }
 
     /// What is missing before a summary can run (None = ready).
@@ -102,18 +294,11 @@ impl LlmConfig {
 
     /// Where a request sends the transcript; None when it stays on this computer.
     pub fn destination(&self) -> Option<String> {
-        match self.preset.as_str() {
-            "claude" => Some("api.anthropic.com (via Claude Code)".into()),
-            // Without a `provider/` in the name OpenCode chooses, and may still send.
-            "opencode" => Some(match self.model.split_once('/') {
-                Some((p, _)) if !p.is_empty() => format!("{p} (via OpenCode)"),
-                _ => "the provider OpenCode chooses".into(),
-            }),
-            _ => {
-                let host = url::Url::parse(&self.base_url).ok()?.host_str()?.to_string();
-                (!matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")).then(|| self.base_url.clone())
-            }
+        if let Some(agent) = self.cli_agent() {
+            return Some(agent.destination(&self.model));
         }
+        let host = url::Url::parse(&self.base_url).ok()?.host_str()?.to_string();
+        (!matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")).then(|| self.base_url.clone())
     }
 }
 
@@ -360,136 +545,88 @@ fn post(c: &LlmConfig, body: &Value) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|e| format!("LLM reply is not JSON: {e}"))
 }
 
-/// One summary run (blocking): returns the parsed reply and, for Claude Code, its session id.
-pub fn summarize_blocking(c: &LlmConfig, title: &str, transcript: &str) -> Result<(Parsed, Option<String>), String> {
-    match c.preset.as_str() {
-        "opencode" => {
-            let message = format!(
-                "{}\n\n{}\n\nAnswer directly with the Markdown sections. Do not call any tools; use only the attached transcript.",
-                system_prompt(c),
-                user_prompt(title, transcript)
-            );
-            let text = opencode::summarize_blocking(
-                opencode::find_opencode().ok_or("OpenCode CLI not found. Install it from opencode.ai.")?,
-                opencode::OpencodeSummarizeRequest { model: c.model.trim().into(), message, transcript: transcript.into() },
-            )?;
-            if text.trim().is_empty() {
-                return Err("OpenCode returned an empty reply".into());
-            }
-            Ok((parse_reply(&text), None))
-        }
-        "claude" => {
-            let t = if title.is_empty() { "Untitled" } else { title };
-            let reply = claude_code::summarize_blocking(
-                claude_code::find_claude().ok_or(CLAUDE_NOT_FOUND)?,
-                claude_code::ClaudeSummarizeRequest {
-                    model: c.model.trim().into(),
-                    system: system_prompt(c),
-                    message: format!("Summarize the meeting \"{t}\". Its transcript is attached below."),
-                    transcript: user_prompt(title, transcript),
-                    title: format!("Meeting summary: {t}"),
-                },
-            )?;
-            if reply.text.trim().is_empty() {
-                return Err("Claude Code returned an empty reply".into());
-            }
-            Ok((parse_reply(&reply.text), reply.session_id))
-        }
-        _ => {
-            let data = post(c, &json!({
-                "model": c.model.trim(),
-                "messages": [
-                    { "role": "system", "content": system_prompt(c) },
-                    { "role": "user", "content": user_prompt(title, transcript) },
-                ],
-                "temperature": 0.2,
-            }))?;
-            let content = data["choices"][0]["message"]["content"].as_str().map(str::trim).unwrap_or("");
-            if content.is_empty() {
-                return Err("LLM returned an empty reply".into());
-            }
-            Ok((parse_reply(content), None))
-        }
+pub fn summarize_blocking(c: &LlmConfig, title: &str, transcript: &str) -> Result<SummaryReply, String> {
+    if let Some(agent) = c.cli_agent() {
+        let t = if title.is_empty() { "Untitled" } else { title };
+        let system = system_prompt(c);
+        let instruction = format!("Summarize the meeting \"{t}\". Its transcript is attached below.");
+        let body = user_prompt(title, transcript);
+        let session_title = format!("Meeting summary: {t}");
+        let reply = agent.run(&CliRequest {
+            model: c.model.trim(),
+            system: &system,
+            instruction: &instruction,
+            transcript: &body,
+            title: &session_title,
+        })?;
+        return Ok(SummaryReply {
+            parsed: parse_reply(&reply.text),
+            session: reply.session_id.map(|id| SessionRef { id, provider: agent }),
+        });
     }
+    let data = post(c, &json!({
+        "model": c.model.trim(),
+        "messages": [
+            { "role": "system", "content": system_prompt(c) },
+            { "role": "user", "content": user_prompt(title, transcript) },
+        ],
+        "temperature": 0.2,
+    }))?;
+    let content = data["choices"][0]["message"]["content"].as_str().map(str::trim).unwrap_or("");
+    if content.is_empty() {
+        return Err("LLM returned an empty reply".into());
+    }
+    Ok(SummaryReply {
+        parsed: parse_reply(content),
+        session: None,
+    })
 }
 
 /// One free-form AI call (blocking) with the configured assistant: `system` rules, `intro` (the
 /// task and any notes) and the transcript. Used by Fill in notes; returns the reply text.
 pub fn complete_blocking(c: &LlmConfig, system: &str, intro: &str, transcript: &str, label: &str) -> Result<String, String> {
-    let text = match c.preset.as_str() {
-        "opencode" => opencode::summarize_blocking(
-            opencode::find_opencode().ok_or("OpenCode CLI not found. Install it from opencode.ai.")?,
-            opencode::OpencodeSummarizeRequest {
-                model: c.model.trim().into(),
-                message: format!("{system}\n\n{intro}\n\nAnswer directly. Do not call any tools; use only the attached transcript."),
-                transcript: transcript.into(),
-            },
-        )?,
-        "claude" => {
-            claude_code::summarize_blocking(
-                claude_code::find_claude().ok_or(CLAUDE_NOT_FOUND)?,
-                claude_code::ClaudeSummarizeRequest {
-                    model: c.model.trim().into(),
-                    system: system.into(),
-                    message: intro.into(),
-                    transcript: transcript.into(),
-                    title: label.into(),
-                },
-            )?
-            .text
-        }
-        _ => {
-            let data = post(c, &json!({
-                "model": c.model.trim(),
-                "messages": [
-                    { "role": "system", "content": system },
-                    { "role": "user", "content": format!("{intro}\n\nTranscript:\n{transcript}") },
-                ],
-                "temperature": 0.2,
-            }))?;
-            data["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string()
-        }
-    };
+    if let Some(agent) = c.cli_agent() {
+        let reply = agent.run(&CliRequest {
+            model: c.model.trim(),
+            system,
+            instruction: intro,
+            transcript,
+            title: label,
+        })?;
+        return Ok(reply.text);
+    }
+    let data = post(c, &json!({
+        "model": c.model.trim(),
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": format!("{intro}\n\nTranscript:\n{transcript}") },
+        ],
+        "temperature": 0.2,
+    }))?;
+    let text = data["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
     if text.trim().is_empty() {
         return Err("The AI returned an empty reply".into());
     }
     Ok(text)
 }
 
-const CLAUDE_NOT_FOUND: &str = "Claude Code CLI not found. Install it from claude.com/claude-code and run `claude` once to log in.";
-
 /// Round-trip check; returns the model names the provider reports.
 pub fn test_blocking(c: &LlmConfig) -> Result<Vec<String>, String> {
-    match c.preset.as_str() {
-        "opencode" => {
-            let s = opencode::status_blocking();
-            if !s.available {
-                return Err("OpenCode CLI not found. Install it from opencode.ai.".into());
-            }
-            Ok(s.models)
-        }
-        "claude" => {
-            let s = claude_code::status_blocking();
-            if !s.available {
-                return Err(CLAUDE_NOT_FOUND.into());
-            }
-            Ok(s.models)
-        }
-        _ => {
-            let data = post(c, &json!({
-                "model": c.model.trim(),
-                "messages": [{ "role": "user", "content": "Reply with the single word: ok" }],
-                "max_tokens": 8,
-                "temperature": 0,
-            }))?;
-            Ok(data["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default())
-        }
+    if let Some(agent) = c.cli_agent() {
+        return agent.test();
     }
+    let data = post(c, &json!({
+        "model": c.model.trim(),
+        "messages": [{ "role": "user", "content": "Reply with the single word: ok" }],
+        "max_tokens": 8,
+        "temperature": 0,
+    }))?;
+    Ok(data["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default())
 }
 
 impl Core {
     pub(crate) async fn summary(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, RpcError> {
-        let failed = |e: String| RpcError::failed(e);
+        let failed = RpcError::failed;
         match method {
             "summary.run" => {
                 let id = params["meetingId"].as_str().ok_or_else(|| RpcError::new(ltc_protocol::codes::INVALID_PARAMS, "meetingId is required"))?.to_string();
@@ -508,13 +645,14 @@ impl Core {
                 if let Some(where_) = config.destination() {
                     self.note_first(&where_, &format!("Summarized \"{title}\" (preview)"), "Full transcript").await?;
                 }
-                let (parsed, session) = tokio::task::spawn_blocking(move || summarize_blocking(&config, &title, &transcript))
+                let reply = tokio::task::spawn_blocking(move || summarize_blocking(&config, &title, &transcript))
                     .await
                     .map_err(|e| failed(e.to_string()))?
                     .map_err(failed)?;
-                let mut v = json!(parsed);
-                if let Some(s) = session {
-                    v["sessionId"] = json!(s);
+                let mut v = json!(reply.parsed);
+                if let Some(s) = reply.session {
+                    v["sessionId"] = json!(s.id);
+                    v["sessionProvider"] = json!(s.provider.id());
                 }
                 Ok(v)
             }
@@ -524,29 +662,49 @@ impl Core {
                     _ => LlmConfig::from_setting(&self.settings_map().await["llm-config"]),
                 };
                 if let Some(where_) = config.destination() {
-                    let (why, sent) = ("Tested the AI assistant connection", "A one-word test prompt");
-                    // OpenCode and Claude Code are only asked for their version and models.
                     if config.local_agent() {
-                        self.log_network(&where_, why, sent).await;
+                        self.log_network(&where_, "Tested the AI assistant connection", "None (version and model list only)").await;
                     } else {
-                        self.note_first(&where_, why, sent).await?;
+                        self.note_first(&where_, "Tested the AI assistant connection", "A one-word test prompt").await?;
                     }
                 }
                 let models = tokio::task::spawn_blocking(move || test_blocking(&config)).await.map_err(|e| failed(e.to_string()))?.map_err(failed)?;
                 Ok(json!({ "models": models }))
             }
             "summary.agents" => {
-                let (oc, cl) = tokio::task::spawn_blocking(|| (opencode::status_blocking(), claude_code::status_blocking()))
+                let only = match params.get("agent") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(CliAgent::from_preset(s).ok_or_else(|| {
+                        RpcError::new(ltc_protocol::codes::INVALID_PARAMS, format!("Unknown agent: {s}"))
+                    })?),
+                    Some(_) => {
+                        return Err(RpcError::new(ltc_protocol::codes::INVALID_PARAMS, "agent must be a string"));
+                    }
+                };
+                let targets: Vec<CliAgent> = match only {
+                    Some(a) => vec![a],
+                    None => CliAgent::ALL.to_vec(),
+                };
+                for &a in &targets {
+                    if a.probes_network() && a.discover().is_some() {
+                        self.log_network(
+                            &a.destination(""),
+                            &format!("Listed {} models", a.display_name()),
+                            "None (model list only)",
+                        )
+                        .await;
+                    }
+                }
+                tokio::task::spawn_blocking(move || probe_agents(&targets))
                     .await
-                    .map_err(|e| failed(e.to_string()))?;
-                Ok(json!({ "opencode": oc, "claude": cl }))
+                    .map_err(|e| failed(e.to_string()))
             }
             _ => Err(RpcError::new(ltc_protocol::codes::METHOD_NOT_FOUND, format!("Unknown method: {method}"))),
         }
     }
 
     async fn run_summary(self: &Arc<Self>, id: String, config: Option<Value>) -> Result<Value, RpcError> {
-        let failed = |e: String| RpcError::failed(e);
+        let failed = RpcError::failed;
         let config = match config {
             Some(c) if !c.is_null() => LlmConfig::from_setting(&c),
             _ => LlmConfig::from_setting(&self.settings_map().await["llm-config"]),
@@ -581,7 +739,7 @@ impl Core {
         self.emit("job.progress", json!({ "job": "summary", "meetingId": id, "stage": "running" }));
         let cfg = config.clone();
         let outcome = tokio::task::spawn_blocking(move || summarize_blocking(&cfg, &title, &markdown)).await.map_err(|e| failed(e.to_string()))?;
-        let (parsed, session) = match outcome {
+        let reply = match outcome {
             Ok(v) => v,
             Err(e) => {
                 self.emit("job.progress", json!({ "job": "summary", "meetingId": id, "stage": "failed", "error": e }));
@@ -589,20 +747,21 @@ impl Core {
             }
         };
         let mut summary = json!({
-            "text": parsed.summary,
-            "keyPoints": parsed.key_points,
-            "actionItems": parsed.action_items,
+            "text": reply.parsed.summary,
+            "keyPoints": reply.parsed.key_points,
+            "actionItems": reply.parsed.action_items,
             "model": config.model.trim(),
             "createdAt": crate::recording::now_ms() as i64,
         });
-        if let Some(d) = parsed.decisions {
+        if let Some(d) = reply.parsed.decisions {
             summary["decisions"] = json!(d);
         }
-        if let Some(q) = parsed.open_questions {
+        if let Some(q) = reply.parsed.open_questions {
             summary["openQuestions"] = json!(q);
         }
-        if let Some(s) = session {
-            summary["sessionId"] = json!(s);
+        if let Some(s) = reply.session {
+            summary["sessionId"] = json!(s.id);
+            summary["sessionProvider"] = json!(s.provider.id());
         }
         let dir = self.ctx.user_dir.clone();
         let mid = id.clone();
@@ -621,6 +780,37 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_agent_all_is_exhaustive_and_has_destinations() {
+        let mut seen = std::collections::HashSet::new();
+        for &agent in CliAgent::ALL {
+            assert!(seen.insert(agent), "duplicate agent in ALL: {agent:?}");
+            assert_eq!(CliAgent::from_preset(agent.id()), Some(agent));
+            assert!(!agent.display_name().is_empty());
+            assert!(!agent.not_found_error().is_empty());
+            assert!(!agent.destination("").is_empty());
+            assert!(!agent.destination("model-x").is_empty());
+            let cfg = LlmConfig { preset: agent.id().into(), model: "m".into(), base_url: String::new(), ..Default::default() };
+            assert_eq!(cfg.cli_agent(), Some(agent));
+            assert!(cfg.local_agent());
+            assert_eq!(cfg.problem(), None);
+            assert!(cfg.destination().is_some());
+        }
+        for &agent in CliAgent::ALL {
+            match agent {
+                CliAgent::Opencode | CliAgent::Claude | CliAgent::Antigravity | CliAgent::Codex => {}
+            }
+        }
+        for variant in [CliAgent::Opencode, CliAgent::Claude, CliAgent::Antigravity, CliAgent::Codex] {
+            assert!(seen.contains(&variant), "{variant:?} missing from CliAgent::ALL");
+        }
+        assert!(CliAgent::Antigravity.probes_network());
+        assert!(!CliAgent::Opencode.probes_network());
+        assert!(!CliAgent::Claude.probes_network());
+        assert!(!CliAgent::Codex.probes_network());
+        assert_eq!(CliAgent::from_preset("ollama"), None);
+    }
 
     #[test]
     fn parses_sections_and_skips_none() {
@@ -663,6 +853,10 @@ mod tests {
         c.preset = "opencode".into();
         c.model = "anthropic/claude".into();
         assert_eq!(c.destination().as_deref(), Some("anthropic (via OpenCode)"));
+        c.preset = "antigravity".into();
+        assert_eq!(c.destination().as_deref(), Some("antigravity.google (via Antigravity)"));
+        c.preset = "codex".into();
+        assert_eq!(c.destination().as_deref(), Some("api.openai.com (via Codex)"));
         c.model = String::new();
         assert_eq!(c.problem(), Some("no model chosen"));
         assert_eq!(LlmConfig::from_setting(&json!("{\"preset\":\"claude\",\"model\":\"opus\"}")).preset, "claude");
@@ -680,7 +874,6 @@ mod tests {
         assert!(md.ends_with("**[00:00] Ana:** hi\n\n**[01:05] Speaker 2:** later\n"));
     }
 
-    /// An OpenAI-compatible server on localhost: summary.run end to end.
     #[tokio::test]
     async fn summarizes_through_an_openai_compatible_endpoint() {
         use std::io::{Read, Write};
@@ -706,7 +899,7 @@ mod tests {
             String::from_utf8_lossy(&got).to_string()
         });
         let root = tempfile::tempdir().unwrap();
-        let core = Core::open(crate::core::CoreConfig { data_dir: root.path().into(), models_dir: None, whisper_cli: None, diarize_dir: None, mirror_dir: Some(std::env::temp_dir().join(format!("ltc-test-mirror-{}", std::process::id()))), calendar_allowed_hosts: crate::core::all_hosts() }).unwrap();
+        let core = Core::open(crate::core::CoreConfig { data_dir: root.path().into(), models_dir: None, whisper_cli: None, diarize_dir: None, mirror_dir: Some(root.path().join("mirror")), calendar_allowed_hosts: crate::core::all_hosts() }).unwrap();
         {
             let mut conn = db::open(root.path()).unwrap();
             db::put(&mut conn, "meetings", &json!({ "id": "m", "title": "Sync", "createdAt": 1, "transcriptionStatus": "completed" })).unwrap();
@@ -721,5 +914,270 @@ mod tests {
         assert!(request.contains("We ship."));
         let stored = db::get(&db::open(root.path()).unwrap(), "meetings", "m").unwrap();
         assert_eq!(stored["summary"]["keyPoints"], json!(["One"]));
+    }
+
+    #[cfg(unix)]
+    mod fake_cli_tests {
+        use super::*;
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        struct EnvGuard {
+            saved: Vec<(&'static str, Option<OsString>)>,
+        }
+
+        impl EnvGuard {
+            fn set(pairs: &[(&'static str, Option<&Path>)]) -> Self {
+                let mut saved = Vec::with_capacity(pairs.len());
+                for &(k, v) in pairs {
+                    saved.push((k, std::env::var_os(k)));
+                    match v {
+                        Some(p) => std::env::set_var(k, p),
+                        None => std::env::remove_var(k),
+                    }
+                }
+                Self { saved }
+            }
+        }
+
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, prev) in self.saved.drain(..).rev() {
+                    match prev {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+
+        fn open_core(root: &Path) -> Arc<Core> {
+            Core::open(crate::core::CoreConfig {
+                data_dir: root.into(),
+                models_dir: None,
+                whisper_cli: None,
+                diarize_dir: None,
+                mirror_dir: Some(root.join("mirror")),
+                calendar_allowed_hosts: crate::core::all_hosts(),
+            })
+            .unwrap()
+        }
+
+        fn seed_meeting(root: &Path, id: &str, notes: &str) {
+            let mut conn = db::open(root).unwrap();
+            db::put(
+                &mut conn,
+                "meetings",
+                &json!({ "id": id, "title": "Sync", "createdAt": 1, "startedAt": 1, "transcriptionStatus": "completed" }),
+            )
+            .unwrap();
+            db::put(
+                &mut conn,
+                "segments",
+                &json!({ "id": format!("{id}-seg-0"), "meetingId": id, "sequence": 0, "startMs": 0, "text": "We decided to launch Friday." }),
+            )
+            .unwrap();
+            if !notes.is_empty() {
+                db::save_notes(&mut conn, id, notes, 0, 5).unwrap();
+            }
+        }
+
+        async fn netlog(core: &Arc<Core>) -> Vec<Value> {
+            match &core.settings_map().await["network-log"] {
+                Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
+                Value::Array(a) => a.clone(),
+                _ => Vec::new(),
+            }
+        }
+
+        const FAKE_AGY: &str = r##"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "agy 1.4.2"
+    exit 0
+fi
+if [ "$1" = "models" ]; then
+    printf '\033[?25l⠋ Fetching...\r\033[2Kgemini-2.5-pro    Pro\ngemini-2.5-flash  Flash\n'
+    exit 0
+fi
+STDIN=$(cat)
+if printf '%s' "$STDIN" | grep -q "after N:"; then
+    printf '{"event":"result","result":{"status":"SUCCESS","response":"after 1: Launch is set for Friday","conversation_id":"agy-notes-1"}}\n'
+else
+    printf '{"event":"init","conversation_id":"agy-sess-1"}\n'
+    printf '{"event":"result","result":{"status":"SUCCESS","response":"# TL;DR\\nLaunching Friday.\\n# Key points\\n- Date confirmed\\n# Action items\\n- Ana: release","conversation_id":"agy-sess-1"}}\n'
+fi
+"##;
+
+        const FAKE_CODEX: &str = r##"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "WARNING: ignoring stale profile" >&2
+    echo "codex-cli 0.99.0"
+    exit 0
+fi
+if [ "$1" = "debug" ] && [ "$2" = "models" ]; then
+    echo '{"models":[{"slug":"gpt-5-mini","visibility":"list","priority":20},{"slug":"hidden-x","visibility":"hidden","priority":1},{"slug":"gpt-5.4","priority":10}]}'
+    exit 0
+fi
+STDIN=$(cat)
+printf '{"type":"thread.started","thread_id":"codex-th-9"}\n'
+if printf '%s' "$STDIN" | grep -q "after N:"; then
+    printf '{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"after 1: Launch is set for Friday"}}\n'
+else
+    printf '{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"# TL;DR\\nLaunching Friday.\\n# Key points\\n- Date confirmed\\n# Action items\\n- Ana: release"}}\n'
+fi
+printf '{"type":"turn.completed"}\n'
+"##;
+
+        #[tokio::test]
+        async fn agents_scoped_probing_and_network_logging() {
+            let _lock = ENV_LOCK.lock().await;
+            let root = tempfile::tempdir().unwrap();
+            let agy = write_script(root.path(), "agy", FAKE_AGY);
+            let codex = write_script(root.path(), "codex", FAKE_CODEX);
+            let _env = EnvGuard::set(&[
+                ("AGY_BIN", Some(&agy)),
+                ("CODEX_BIN", Some(&codex)),
+            ]);
+            let core = open_core(root.path());
+
+            let err = core.summary("summary.agents", json!({ "agent": "nope" })).await.unwrap_err();
+            assert_eq!(err.code, ltc_protocol::codes::INVALID_PARAMS);
+
+            let codex_only = core.summary("summary.agents", json!({ "agent": "codex" })).await.unwrap();
+            assert!(codex_only.get("antigravity").is_none());
+            assert_eq!(codex_only["codex"]["available"], true);
+            assert_eq!(codex_only["codex"]["version"], "codex-cli 0.99.0");
+            assert_eq!(codex_only["codex"]["models"], json!(["gpt-5.4", "gpt-5-mini"]));
+            assert!(netlog(&core).await.is_empty());
+
+            let agy_only = core.summary("summary.agents", json!({ "agent": "antigravity" })).await.unwrap();
+            assert!(agy_only.get("codex").is_none());
+            assert_eq!(agy_only["antigravity"]["available"], true);
+            assert_eq!(agy_only["antigravity"]["version"], "agy 1.4.2");
+            assert_eq!(agy_only["antigravity"]["models"], json!(["gemini-2.5-pro", "gemini-2.5-flash"]));
+            let rows = netlog(&core).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["host"], "antigravity.google (via Antigravity)");
+            assert_eq!(rows[0]["why"], "Listed Antigravity models");
+
+            let all = core.summary("summary.agents", json!({})).await.unwrap();
+            for agent in CliAgent::ALL {
+                assert!(all.get(agent.id()).is_some(), "missing {}", agent.id());
+            }
+        }
+
+        #[tokio::test]
+        async fn test_and_cache_fallback_and_error_propagation() {
+            let _lock = ENV_LOCK.lock().await;
+            let root = tempfile::tempdir().unwrap();
+            let agy_err = write_script(
+                root.path(),
+                "agy-err",
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.0'; exit 0; fi\necho 'Error: Please sign in first.'\nexit 1\n",
+            );
+            let codex_no_debug = write_script(
+                root.path(),
+                "codex-cache",
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex 0.5'; exit 0; fi\nexit 1\n",
+            );
+            let codex_home = root.path().join("codex-home");
+            std::fs::create_dir_all(&codex_home).unwrap();
+            std::fs::write(
+                codex_home.join("models_cache.json"),
+                r#"{"models":[{"slug":"gpt-5.4","visibility":"list","priority":1}]}"#,
+            )
+            .unwrap();
+            let _env = EnvGuard::set(&[
+                ("AGY_BIN", Some(&agy_err)),
+                ("CODEX_BIN", Some(&codex_no_debug)),
+                ("CODEX_HOME", Some(&codex_home)),
+            ]);
+            let core = open_core(root.path());
+
+            let err = core
+                .summary("summary.test", json!({ "config": { "preset": "antigravity", "model": "gemini-2.5-pro" } }))
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("Please sign in first"), "{}", err.message);
+
+            let res = core
+                .summary("summary.test", json!({ "config": { "preset": "codex", "model": "gpt-5.4" } }))
+                .await
+                .unwrap();
+            assert_eq!(res["models"], json!(["gpt-5.4"]));
+
+            let rows = netlog(&core).await;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["sent"], "None (version and model list only)");
+            assert_eq!(rows[1]["sent"], "None (version and model list only)");
+        }
+
+        #[tokio::test]
+        async fn antigravity_and_codex_run_text_and_enhance() {
+            let _lock = ENV_LOCK.lock().await;
+            let root = tempfile::tempdir().unwrap();
+            let agy = write_script(root.path(), "agy", FAKE_AGY);
+            let codex = write_script(root.path(), "codex", FAKE_CODEX);
+            let _env = EnvGuard::set(&[
+                ("AGY_BIN", Some(&agy)),
+                ("CODEX_BIN", Some(&codex)),
+            ]);
+            let core = open_core(root.path());
+
+            for (preset, model, expected_session, meeting_id) in [
+                ("antigravity", "gemini-2.5-pro", "agy-sess-1", "m-agy"),
+                ("codex", "gpt-5.4", "codex-th-9", "m-codex"),
+            ] {
+                let config = json!({ "preset": preset, "model": model });
+
+                let preview = core
+                    .summary("summary.text", json!({ "title": "Sync", "transcript": "Friday launch.", "config": config }))
+                    .await
+                    .unwrap();
+                assert_eq!(preview["summary"], "Launching Friday.");
+                assert_eq!(preview["sessionId"], expected_session);
+                assert_eq!(preview["sessionProvider"], preset);
+
+                seed_meeting(root.path(), meeting_id, "Launch plan");
+                let run = core
+                    .summary("summary.run", json!({ "meetingId": meeting_id, "config": config }))
+                    .await
+                    .unwrap();
+                assert_eq!(run["text"], "Launching Friday.");
+                assert_eq!(run["keyPoints"], json!(["Date confirmed"]));
+                assert_eq!(run["actionItems"], json!(["Ana: release"]));
+                assert_eq!(run["sessionId"], expected_session);
+                assert_eq!(run["sessionProvider"], preset);
+
+                let stored = db::get(&db::open(root.path()).unwrap(), "meetings", meeting_id).unwrap();
+                assert_eq!(stored["summary"]["sessionId"], expected_session);
+                assert_eq!(stored["summary"]["sessionProvider"], preset);
+
+                let enhanced = core
+                    .call("notes.enhance", json!({ "meetingId": meeting_id, "config": config }), None)
+                    .await
+                    .unwrap()
+                    .0;
+                assert_eq!(
+                    enhanced["blocks"],
+                    json!([
+                        { "kind": "owner", "text": "Launch plan" },
+                        { "kind": "ai", "text": "Launch is set for Friday" }
+                    ])
+                );
+            }
+        }
     }
 }

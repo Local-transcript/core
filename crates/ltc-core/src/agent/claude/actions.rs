@@ -5,13 +5,12 @@
 //! Claude Code is not the gate: it passes bad values through and carries on
 //! after refusing a tool of its own. The core ends the reply on any tool use
 //! but ours and checks every call itself.
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
-use crate::agent::Call;
-use crate::look::{fields, Kind};
+use crate::agent::{look_tools, Call};
 
-pub(super) const SERVER: &str = "lt";
-const NAMES: [&str; 5] = ["look_get", "look_list", "look_set", "look_use", "look_save"];
+pub(super) const SERVER: &str = look_tools::SERVER;
+const NAMES: [&str; 5] = look_tools::NAMES;
 
 /// The names Claude Code uses for them.
 pub(super) fn tools() -> Vec<String> {
@@ -40,32 +39,7 @@ pub(super) fn user_message(text: &str) -> String {
 /// `None` = an unknown action, an unknown or missing field, or a wrong type.
 /// Values are the core's to judge.
 fn call(name: &str, arguments: &Value) -> Option<Call> {
-    let empty = Map::new();
-    let mut args = match arguments {
-        Value::Null => empty,
-        Value::Object(map) => map.clone(),
-        _ => return None,
-    };
-    let text = |v: Option<Value>| match v {
-        Some(Value::String(text)) => Some(text),
-        _ => None,
-    };
-    let call = match name {
-        "look_get" => Call::Get,
-        "look_list" => Call::List,
-        "look_set" => {
-            let partial = match args.remove("partial") {
-                None => true,
-                Some(v) => v.as_bool()?,
-            };
-            let changes = args.remove("changes").filter(Value::is_object)?;
-            Call::Set { changes, partial }
-        }
-        "look_use" => Call::Use { id: text(args.remove("id"))? },
-        "look_save" => Call::Save { name: text(args.remove("name"))? },
-        _ => return None,
-    };
-    args.is_empty().then_some(call)
+    look_tools::parse_call(name, arguments)
 }
 
 /// What a `control_request` asks for.
@@ -123,49 +97,6 @@ pub(super) fn request(msg: &Value) -> Option<Request> {
     Some(Request::Protocol(id.line(result)))
 }
 
-fn object(properties: Value, required: &[&str]) -> Value {
-    json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
-}
-
-/// The shape of `changes`, from the one table of the look's fields.
-fn changes() -> Value {
-    let mut top = Map::new();
-    for (path, kind, _) in fields() {
-        let schema = match kind {
-            Kind::Bool => json!({ "type": "boolean" }),
-            Kind::Choice(words) => json!({ "type": "string", "enum": words }),
-            Kind::Colour => json!({ "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" }),
-            Kind::Number { min, max, .. } => json!({ "type": "number", "minimum": min, "maximum": max }),
-        };
-        match path.split_once('.') {
-            None => {
-                top.insert(path, schema);
-            }
-            Some((group, name)) => {
-                let group = top.entry(group.to_string()).or_insert_with(|| object(json!({}), &[]));
-                group["properties"][name] = schema;
-            }
-        }
-    }
-    object(Value::Object(top), &[])
-}
-
 fn list() -> Value {
-    let tool = |name: &str, description: &str, schema: Value| json!({ "name": name, "description": description, "inputSchema": schema });
-    json!([
-        tool("look_get", "The look of the app that is on screen now.", object(json!({}), &[])),
-        tool("look_list", "The ready-made looks and the user's saved looks, with their ids.", object(json!({}), &[])),
-        tool(
-            "look_set",
-            "Change the look of the app. All or nothing. Text must stay readable (at least 4.5:1 against its background). \
-             partial (default true) keeps the fields you do not name; false makes them the standard ones.",
-            object(json!({ "changes": changes(), "partial": { "type": "boolean" } }), &["changes"]),
-        ),
-        tool("look_use", "Use a ready-made or saved look, by its id from look_list.", object(json!({ "id": { "type": "string" } }), &["id"])),
-        tool(
-            "look_save",
-            "Save the look on screen under a new name. It cannot replace a saved look.",
-            object(json!({ "name": { "type": "string" } }), &["name"]),
-        ),
-    ])
+    look_tools::list()
 }

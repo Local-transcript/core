@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS meetings(id TEXT PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS segments(id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS segments_by_meeting ON segments(meeting_id);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notetaker_sessions(id TEXT PRIMARY KEY, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notetaker_segments(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS notetaker_segments_by_session ON notetaker_segments(session_id);
 ";
 
 fn sql(e: rusqlite::Error) -> String {
@@ -87,9 +90,9 @@ fn parse(json: String) -> Result<Value, String> {
     serde_json::from_str(&json).map_err(|e| format!("Stored value is damaged: {e}"))
 }
 
-/// Meeting fields only `notes.save` (and later the Obsidian export) may write. A client's
-/// whole-record `put`/`put_if_unchanged` or a `patch` never changes them.
-const PROTECTED: &[&str] = &["notes", "obsidian"];
+/// Meeting fields only core-owned paths (`notes.save`, Obsidian export, Gmail audit trail) may
+/// write. A client's whole-record `put`/`put_if_unchanged` or a `patch` never changes them.
+const PROTECTED: &[&str] = &["notes", "obsidian", "gmailMessages"];
 
 fn without_protected(meeting: &Value) -> Value {
     let mut copy = meeting.clone();
@@ -142,6 +145,20 @@ pub fn set_obsidian(conn: &mut Connection, meeting_id: &str, record: &Value) -> 
     let mut meeting = read(&tx, Store::Meetings, meeting_id)?;
     let Some(obj) = meeting.as_object_mut() else { return Ok(false) };
     obj.insert("obsidian".into(), record.clone());
+    put_in(&tx, Store::Meetings, &meeting)?;
+    tx.commit().map_err(sql)?;
+    Ok(true)
+}
+
+/// Append a Gmail draft/sent audit record onto `Meeting.gmailMessages` atomically.
+/// Returns false when the meeting is gone.
+pub fn append_gmail_message(conn: &mut Connection, meeting_id: &str, record: Value) -> Result<bool, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let mut meeting = read(&tx, Store::Meetings, meeting_id)?;
+    let Some(obj) = meeting.as_object_mut() else { return Ok(false) };
+    let mut list = obj.get("gmailMessages").and_then(Value::as_array).cloned().unwrap_or_default();
+    list.push(record);
+    obj.insert("gmailMessages".into(), Value::Array(list));
     put_in(&tx, Store::Meetings, &meeting)?;
     tx.commit().map_err(sql)?;
     Ok(true)
@@ -539,4 +556,115 @@ pub fn export_table(conn: Option<&Connection>, store: &str, out: &mut impl std::
         }
     }
     out.write_all(b"]").map_err(io_err)
+}
+
+pub fn nt_list(conn: &Connection) -> Result<Vec<Value>, String> {
+    collect(conn, "SELECT json FROM notetaker_sessions ORDER BY id", &[])
+}
+
+pub fn nt_get(conn: &Connection, id: &str) -> Result<Value, String> {
+    let json: Option<String> = conn
+        .query_row("SELECT json FROM notetaker_sessions WHERE id = ?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(sql)?;
+    json.map(parse).transpose().map(|v| v.unwrap_or(Value::Null))
+}
+
+pub fn nt_put(conn: &mut Connection, id: &str, value: &Value) -> Result<(), String> {
+    if !value.is_object() {
+        return Err("Only objects can be stored.".into());
+    }
+    let json = text(value)?;
+    conn.execute(
+        "INSERT INTO notetaker_sessions(id, json) VALUES(?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+        params![id, json],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+pub fn nt_patch(conn: &mut Connection, id: &str, patch: Map<String, Value>) -> Result<Value, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let existing: Option<String> = tx
+        .query_row("SELECT json FROM notetaker_sessions WHERE id = ?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(sql)?;
+    let Some(existing) = existing else {
+        return Ok(Value::Null);
+    };
+    let mut current = parse(existing)?;
+    current.as_object_mut().ok_or("Stored value is not an object.")?.extend(patch);
+    tx.execute(
+        "UPDATE notetaker_sessions SET json = ?1 WHERE id = ?2",
+        params![text(&current)?, id],
+    )
+    .map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    Ok(current)
+}
+
+pub fn nt_get_segments(conn: &Connection, session_id: &str) -> Result<Vec<Value>, String> {
+    collect(conn, "SELECT json FROM notetaker_segments WHERE session_id = ?1 ORDER BY id", &[&session_id])
+}
+
+/// Replace a Notetaker session's segments and patch its record atomically.
+/// Returns false if the session no longer exists (no-op on deleted sessions).
+pub fn nt_commit_segments(
+    conn: &mut Connection,
+    session_id: &str,
+    segments: &[Value],
+    patch: &Map<String, Value>,
+) -> Result<bool, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    let existing: Option<String> = tx
+        .query_row("SELECT json FROM notetaker_sessions WHERE id = ?1", [session_id], |r| r.get(0))
+        .optional()
+        .map_err(sql)?;
+    let Some(existing) = existing else {
+        return Ok(false);
+    };
+    let mut session = match parse(existing)? {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    for (k, v) in patch {
+        session.insert(k.clone(), v.clone());
+    }
+    tx.execute("DELETE FROM notetaker_segments WHERE session_id = ?1", [session_id]).map_err(sql)?;
+    for segment in segments {
+        let mut segment = segment.clone();
+        let seg_id = segment
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+            .ok_or("The segment has no string `id`.")?
+            .to_string();
+        match segment.as_object_mut() {
+            Some(obj) => {
+                obj.insert("sessionId".into(), Value::String(session_id.to_string()));
+            }
+            None => return Err("Segments must be objects.".into()),
+        }
+        tx.execute(
+            "INSERT INTO notetaker_segments(id, session_id, json) VALUES(?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, json = excluded.json",
+            params![seg_id, session_id, text(&segment)?],
+        )
+        .map_err(sql)?;
+    }
+    tx.execute(
+        "UPDATE notetaker_sessions SET json = ?1 WHERE id = ?2",
+        params![text(&Value::Object(session))?, session_id],
+    )
+    .map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    Ok(true)
+}
+
+pub fn nt_delete(conn: &mut Connection, id: &str) -> Result<(), String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+    tx.execute("DELETE FROM notetaker_segments WHERE session_id = ?1", [id]).map_err(sql)?;
+    tx.execute("DELETE FROM notetaker_sessions WHERE id = ?1", [id]).map_err(sql)?;
+    tx.commit().map_err(sql)
 }

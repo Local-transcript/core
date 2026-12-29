@@ -78,7 +78,12 @@ pub(crate) fn recording_now(id: &str) -> bool {
 
 /// The recorder's status; while Stop saves a meeting the recorder is idle, so
 /// say `stopping` with that meeting instead (other windows keep it hidden).
+/// When Notetaker owns the recorder, report idle so Meeting UIs never mistake
+/// a Mind Flow capture for a Meeting.
 fn status_with_closing(diagnostics: bool) -> recorder::Status {
+    if recorder::owner() == Some(recorder::Owner::Notetaker) {
+        return recorder::Status { state: "idle".into(), ..Default::default() };
+    }
     let mut status = recorder::status(diagnostics);
     if status.meeting_id.is_none() {
         if let Some(id) = crate::util::lock(&CLOSING).first() {
@@ -87,6 +92,16 @@ fn status_with_closing(diagnostics: bool) -> recorder::Status {
         }
     }
     status
+}
+
+fn reject_if_notetaker_recording() -> Result<(), RpcError> {
+    if recorder::owner() == Some(recorder::Owner::Notetaker) {
+        return Err(RpcError::new(
+            ltc_protocol::codes::BUSY,
+            "Notetaker (Mind Flow) is currently recording. Stop it first.",
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse to delete a meeting, or its audio, while it is being recorded: the
@@ -109,6 +124,7 @@ impl Core {
             "recording.devices" => ok(json!(off(recorder::devices).await?)),
             "recording.start" => ok(self.start_recording(params).await?),
             "recording.pause" | "recording.resume" => {
+                reject_if_notetaker_recording()?;
                 let paused = method == "recording.pause";
                 off(move || recorder::set_paused(paused)).await?.map_err(failed)?;
                 let status = recorder::status(false);
@@ -165,6 +181,7 @@ impl Core {
     }
 
     async fn start_recording(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        reject_if_notetaker_recording()?;
         let mode = params["mode"].as_str().unwrap_or_default().to_string();
         if !matches!(mode.as_str(), "speaker" | "device" | "dual") {
             return Err(RpcError::new(ltc_protocol::codes::INVALID_PARAMS, format!("Unknown recording mode: {mode} (speaker | device | dual)")));
@@ -201,6 +218,7 @@ impl Core {
             mirror_path,
             live,
             started_at: params.get("startedAt").and_then(Value::as_u64).unwrap_or(now),
+            owner: recorder::Owner::Meeting,
         };
         let root = recordings::root(self.data_dir());
         let reply = off(move || recorder::start(&root, request)).await?.map_err(failed)?;
@@ -284,6 +302,7 @@ impl Core {
     }
 
     async fn stop_recording(self: &Arc<Self>) -> Result<Value, RpcError> {
+        reject_if_notetaker_recording()?;
         let Some(id) = recorder::status(false).meeting_id else {
             return Err(failed("No recording is running."));
         };
@@ -343,8 +362,14 @@ impl Core {
 
     /// Stop and save a running recording (the core is shutting down).
     pub async fn finish_recording(self: &Arc<Self>) {
-        if recorder::is_recording() {
-            let _ = self.stop_recording().await;
+        match recorder::owner() {
+            Some(recorder::Owner::Notetaker) => {
+                let _ = self.stop_notetaker().await;
+            }
+            Some(recorder::Owner::Meeting) => {
+                let _ = self.stop_recording().await;
+            }
+            None => {}
         }
         let _ = off(recorder::monitor::stop).await;
     }

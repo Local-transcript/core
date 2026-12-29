@@ -433,8 +433,10 @@ impl Core {
             "storage.usage" => {
                 let (data, models, folder) = (self.ctx.user_dir.clone(), self.engine.models_dir(), self.mirror_root().await);
                 blocking(Box::new(move || {
+                    let audio = dir_size(&crate::recordings::root(&data), &|_| true)
+                        + dir_size(&crate::notetaker::audio_root(&data), &|_| true);
                     json!({
-                        "audioBytes": dir_size(&crate::recordings::root(&data), &|_| true),
+                        "audioBytes": audio,
                         "modelBytes": dir_size(&models, &|p| p.extension().is_some_and(|e| e == "bin" || e == "onnx")),
                         "textBytes": dir_size(&folder, &|p| !is_audio(p)),
                         "freeBytes": free_space(&folder).or_else(|| free_space(&data)),

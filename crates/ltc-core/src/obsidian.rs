@@ -28,9 +28,11 @@ pub struct Config {
     pub enabled: bool,
     pub vault_dir: String,
     pub subfolder: String,
+    pub notetaker_auto_export: bool,
+    pub notetaker_subfolder: String,
 }
 
-/// `obsidian-config` with its defaults (`{enabled: false, vaultDir: "", subfolder: "Meetings"}`).
+/// `obsidian-config` with its defaults (`{enabled: false, vaultDir: "", subfolder: "Meetings", notetakerAutoExport: false, notetakerSubfolder: "Notetaker"}`).
 pub fn config(setting: &Value) -> Config {
     let v = match setting {
         Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
@@ -40,11 +42,13 @@ pub fn config(setting: &Value) -> Config {
         enabled: v["enabled"].as_bool().unwrap_or(false),
         vault_dir: v["vaultDir"].as_str().unwrap_or("").trim().to_string(),
         subfolder: v["subfolder"].as_str().map(|s| s.trim().to_string()).unwrap_or_else(|| "Meetings".into()),
+        notetaker_auto_export: v["notetakerAutoExport"].as_bool().unwrap_or(false),
+        notetaker_subfolder: v["notetakerSubfolder"].as_str().map(|s| s.trim().to_string()).unwrap_or_else(|| "Notetaker".into()),
     }
 }
 
-// SHA-256 (FIPS 180-4), so the hand-edit check needs no new dependency.
-pub fn sha256_hex(data: &[u8]) -> String {
+// SHA-256 (FIPS 180-4), so the hand-edit check and PKCE need no new dependency.
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
         0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
@@ -72,7 +76,15 @@ pub fn sha256_hex(data: &[u8]) -> String {
         }
         h = compress(h, &w, &K);
     }
-    h.iter().map(|x| format!("{x:08x}")).collect()
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    sha256_bytes(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn compress(h: [u32; 8], w: &[u32; 64], k: &[u32; 64]) -> [u32; 8] {
@@ -184,6 +196,38 @@ pub fn render_note(meeting: &Value, segments: &[Value]) -> String {
         }
         let mut lines = text.lines();
         out += &format!("> [{:02}:{:02}]{who} {}\n", ms / 60000, (ms % 60000) / 1000, lines.next().unwrap_or("").trim_end());
+        for l in lines {
+            out += &format!("> {}\n", l.trim_end());
+        }
+    }
+    out
+}
+
+/// The Notetaker (Mind Flow) note: YAML front matter, comprehensive transcript Markdown,
+/// then the raw transcript as a folded callout.
+pub fn render_notetaker_note(note: &Value, segments: &[Value]) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let mut out = String::from("---\n");
+    out += &format!("date: {}\n", q(&local_time(started_at(note)).format("%Y-%m-%d %H:%M").to_string()));
+    out += &format!("title: {}\n", q(&one_line(note["title"].as_str().unwrap_or(""))));
+    out += "type: \"notetaker\"\n";
+    out += "source: \"Local Transcribe\"\n---\n\n";
+    let md = note["transcript"]["markdown"].as_str().unwrap_or("").trim();
+    if !md.is_empty() {
+        out += md;
+        out += "\n";
+    }
+    out += "\n> [!note]- Raw transcript\n";
+    let mut ordered: Vec<&Value> = segments.iter().collect();
+    ordered.sort_by_key(|s| (s["sequence"].as_u64().unwrap_or(0), s["startMs"].as_i64().unwrap_or(0)));
+    for s in ordered {
+        let ms = s["startMs"].as_i64().unwrap_or(0).max(0);
+        let text = s["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let mut lines = text.lines();
+        out += &format!("> [{:02}:{:02}] {}\n", ms / 60000, (ms % 60000) / 1000, lines.next().unwrap_or("").trim_end());
         for l in lines {
             out += &format!("> {}\n", l.trim_end());
         }
@@ -372,6 +416,110 @@ pub fn write_blocking(user_dir: &Path, cfg: &Config, meeting_id: &str) -> Result
     if !same {
         record["writtenAt"] = json!(crate::recording::now_ms());
         db::set_obsidian(&mut conn, meeting_id, &record)?;
+    }
+    Ok(Outcome::Done { status, path: shown.to_string_lossy().into_owned() })
+}
+
+/// Write one Notetaker (Mind Flow) note into the Obsidian vault. Blocking.
+pub fn write_notetaker_note(user_dir: &Path, id: &str, cfg: &Config, auto: bool) -> Result<Outcome, String> {
+    if (auto && !cfg.notetaker_auto_export) || cfg.vault_dir.trim().is_empty() {
+        return Ok(Outcome::Done { status: Status::Off, path: String::new() });
+    }
+    let mut conn = db::open(user_dir)?;
+    let note = db::nt_get(&conn, id)?;
+    if note.is_null() {
+        return Ok(Outcome::Gone);
+    }
+    let segments = db::nt_get_segments(&conn, id)?;
+    let sub_cfg = Config {
+        enabled: true,
+        vault_dir: cfg.vault_dir.clone(),
+        subfolder: cfg.notetaker_subfolder.clone(),
+        notetaker_auto_export: cfg.notetaker_auto_export,
+        notetaker_subfolder: cfg.notetaker_subfolder.clone(),
+    };
+    let folder = folder_for(&sub_cfg)?;
+    let stored = &note["obsidian"];
+    let kept = stored["path"].as_str().map(PathBuf::from).filter(|p| p.parent() == Some(folder.as_path()));
+    let target = match &kept {
+        Some(p) => p.clone(),
+        None => {
+            let stem = note_stem(&note);
+            let mut n = 1;
+            loop {
+                let name = if n == 1 { format!("{stem}.md") } else { format!("{stem} ({n}).md") };
+                let candidate = folder.join(name);
+                if !exists(&candidate) {
+                    break candidate;
+                }
+                n += 1;
+                if n > 1000 {
+                    return Err("Too many notes with the same name.".into());
+                }
+            }
+        }
+    };
+    let body = render_notetaker_note(&note, &segments).into_bytes();
+    let body_hash = sha256_hex(&body);
+    let existing = regular(&target)?;
+    let p = |x: &Path| x.to_string_lossy().into_owned();
+    let (status, shown, patch) = match existing {
+        None => {
+            put_file(&target, &body)?;
+            (Status::Written, target.clone(), json!({ "path": p(&target), "sha256": body_hash }))
+        }
+        Some(bytes) => {
+            let on_disk = sha256_hex(&bytes);
+            let ours = kept.is_some() && stored["sha256"].as_str() == Some(on_disk.as_str());
+            if on_disk == body_hash {
+                (Status::Unchanged, target.clone(), json!({ "path": p(&target), "sha256": body_hash }))
+            } else if ours {
+                put_file(&target, &body)?;
+                (Status::Written, target.clone(), json!({ "path": p(&target), "sha256": body_hash }))
+            } else {
+                let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("note").to_string();
+                let mut n = 1;
+                let copy = loop {
+                    let name = if n == 1 { format!("{stem} (app copy).md") } else { format!("{stem} (app copy {n}).md") };
+                    let candidate = folder.join(name);
+                    match regular(&candidate)? {
+                        None => break candidate,
+                        Some(old) => {
+                            let h = sha256_hex(&old);
+                            if Some(candidate.as_path()) == stored["copyPath"].as_str().map(Path::new)
+                                && stored["copySha256"].as_str() == Some(h.as_str())
+                            {
+                                break candidate;
+                            }
+                            if h == body_hash {
+                                break candidate;
+                            }
+                        }
+                    }
+                    n += 1;
+                    if n > 1000 {
+                        return Err("Too many app copies.".into());
+                    }
+                };
+                if regular(&copy)?.map(|b| sha256_hex(&b)) != Some(body_hash.clone()) {
+                    put_file(&copy, &body)?;
+                }
+                let sha256 = stored["sha256"].as_str().map(String::from).unwrap_or(on_disk);
+                (
+                    Status::SideCopy,
+                    copy.clone(),
+                    json!({ "path": p(&target), "sha256": sha256, "copyPath": p(&copy), "copySha256": body_hash }),
+                )
+            }
+        }
+    };
+    let mut record = patch;
+    let same = status == Status::Unchanged && stored["path"] == record["path"] && stored["sha256"] == record["sha256"];
+    if !same {
+        record["updatedAt"] = json!(crate::recording::now_ms());
+        let mut nt_patch = serde_json::Map::new();
+        nt_patch.insert("obsidian".into(), record);
+        db::nt_patch(&mut conn, id, nt_patch)?;
     }
     Ok(Outcome::Done { status, path: shown.to_string_lossy().into_owned() })
 }
@@ -896,5 +1044,40 @@ mod tests {
         let status = call(&c, "core.status", json!({})).await.unwrap();
         assert_eq!(status["busy"], false);
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn notetaker_config_defaults_and_render() {
+        let def = config(&Value::Null);
+        assert!(!def.notetaker_auto_export);
+        assert_eq!(def.notetaker_subfolder, "Notetaker");
+
+        let custom = config(&json!({
+            "vaultDir": "/tmp/v",
+            "notetakerAutoExport": true,
+            "notetakerSubfolder": "  Mind Flow  "
+        }));
+        assert!(custom.notetaker_auto_export);
+        assert_eq!(custom.notetaker_subfolder, "Mind Flow");
+
+        let note = json!({
+            "id": "nt-1",
+            "title": "Morning \"Ideas\"\nLine 2",
+            "startedAt": AT,
+            "transcript": {
+                "markdown": "## Main Idea\n\nDetailed prose paragraph."
+            }
+        });
+        let segs = vec![
+            json!({ "sequence": 1, "startMs": 65_000, "text": "second line\nwrapped" }),
+            json!({ "sequence": 0, "startMs": 0, "text": "first line" }),
+        ];
+        let rendered = render_notetaker_note(&note, &segs);
+        assert!(rendered.starts_with("---\ndate: \""));
+        assert!(rendered.contains("title: \"Morning \\\"Ideas\\\" Line 2\"\n"));
+        assert!(rendered.contains("type: \"notetaker\"\n"));
+        assert!(rendered.contains("source: \"Local Transcribe\"\n---\n\n"));
+        assert!(rendered.contains("## Main Idea\n\nDetailed prose paragraph.\n\n> [!note]- Raw transcript\n"));
+        assert!(rendered.contains("> [00:00] first line\n> [01:05] second line\n> wrapped\n"));
     }
 }

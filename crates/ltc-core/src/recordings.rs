@@ -109,9 +109,9 @@ pub fn read_meta(user_dir: &Path, meeting_id: &str) -> Result<Option<String>, St
     Ok(fs::read_to_string(meeting_dir(&root(user_dir), meeting_id)?.join(META)).ok())
 }
 
-/// Tracks and their chunk names; [] when nothing is stored.
-pub fn list(user_dir: &Path, meeting_id: &str) -> Result<Vec<TrackChunks>, String> {
-    let dir = meeting_dir(&root(user_dir), meeting_id)?;
+/// Tracks and their chunk names under `store_root`; [] when nothing is stored.
+pub fn list_in(store_root: &Path, meeting_id: &str) -> Result<Vec<TrackChunks>, String> {
+    let dir = meeting_dir(store_root, meeting_id)?;
     let mut tracks: Vec<TrackChunks> = fs::read_dir(&dir)
         .map(|rd| {
             rd.flatten()
@@ -130,17 +130,31 @@ pub fn list(user_dir: &Path, meeting_id: &str) -> Result<Vec<TrackChunks>, Strin
     Ok(tracks)
 }
 
-/// Snapshot the chunk paths in concatenation order. The HTTP body opens one at a time.
-pub fn track_paths(user_dir: &Path, meeting_id: &str, track: &str) -> Result<Vec<PathBuf>, String> {
-    let dir = track_dir(&root(user_dir), meeting_id, track)?;
+/// Tracks and their chunk names; [] when nothing is stored.
+pub fn list(user_dir: &Path, meeting_id: &str) -> Result<Vec<TrackChunks>, String> {
+    list_in(&root(user_dir), meeting_id)
+}
+
+/// Snapshot the chunk paths in concatenation order under `store_root`.
+pub fn track_paths_in(store_root: &Path, meeting_id: &str, track: &str) -> Result<Vec<PathBuf>, String> {
+    let dir = track_dir(store_root, meeting_id, track)?;
     Ok(chunk_names(&dir).into_iter().map(|name| dir.join(name)).collect())
 }
 
-pub fn delete(user_dir: &Path, meeting_id: &str) -> Result<(), String> {
-    let dir = meeting_dir(&root(user_dir), meeting_id)?;
+/// Snapshot the chunk paths in concatenation order. The HTTP body opens one at a time.
+pub fn track_paths(user_dir: &Path, meeting_id: &str, track: &str) -> Result<Vec<PathBuf>, String> {
+    track_paths_in(&root(user_dir), meeting_id, track)
+}
+
+pub fn delete_in(store_root: &Path, meeting_id: &str) -> Result<(), String> {
+    let dir = meeting_dir(store_root, meeting_id)?;
     match fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("Could not delete the recording: {e}")),
     }
+}
+
+pub fn delete(user_dir: &Path, meeting_id: &str) -> Result<(), String> {
+    delete_in(&root(user_dir), meeting_id)
 }
