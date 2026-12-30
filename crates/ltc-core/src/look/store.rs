@@ -514,7 +514,7 @@ mod tests {
         // Undo gives back exactly what was on screen before.
         l.undo(None).unwrap();
         let back = l.get()["look"].clone();
-        assert_eq!((&back["colors"]["accent"], &back["corners"], &back["motion"]), (&json!("#2f6bff"), &json!(0), &json!(false)));
+        assert_eq!((&back["colors"]["accent"], &back["corners"], &back["motion"]), (&json!("#2f6bff"), &json!(12), &json!(false)));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -551,7 +551,7 @@ mod tests {
         for bad in [json!({ "corners": 99 }), json!({ "corners": 4, "colors": { "text": "#ffffff" } }), json!({ "nope": 1 })] {
             assert!(matches!(l.set(&bad, true, None), Err(Fail::Refused(_))), "{bad}");
         }
-        assert_eq!(l.set(&json!({ "corners": 0 }), true, None).unwrap().change, None);
+        assert_eq!(l.set(&json!({ "corners": 12 }), true, None).unwrap().change, None);
         assert_eq!(l.marks(), (None, vec![]));
         assert_eq!(l.get()["rev"], 0);
     }
@@ -568,7 +568,7 @@ mod tests {
         }
         assert!(l.save("night", true).is_err(), "ready-made looks are never replaced");
         let (done, name) = l.use_look("standard", None).unwrap();
-        assert_eq!((done.changed, name.as_str(), corners(&l)), (vec!["corners"], "Standard look", json!(0)));
+        assert_eq!((done.changed, name.as_str(), corners(&l)), (vec!["corners"], "Standard look", json!(12)));
         assert!(l.use_look("nothing", None).is_err());
         l.use_look(&id, None).unwrap();
         assert_eq!(corners(&l), 9);
@@ -585,7 +585,7 @@ mod tests {
         }
         assert!(l.save("one more", false).unwrap_err().sentence().contains("50 saved looks"));
         // Five ready-made, the user's own last one differs from nothing here.
-        assert_eq!(l.list().as_array().unwrap().len(), 5 + SAVED);
+        assert_eq!(l.list().as_array().unwrap().len(), 6 + SAVED);
     }
 
     #[test]
@@ -701,7 +701,7 @@ mod tests {
         mode(0o000);
         assert_eq!(l.get()["look"], super::super::standard());
         assert_eq!(l.get()["unread"], true);
-        assert_eq!(l.list().as_array().unwrap().len(), 5, "ready-made looks only");
+        assert_eq!(l.list().as_array().unwrap().len(), 6, "ready-made looks only");
         assert_eq!(l.marks(), (None, vec![]));
         let refusals = [
             l.set(&json!({ "corners": 3 }), true, None).map(|_| ()),
@@ -767,13 +767,13 @@ mod tests {
         write(json!({ "format": 2, "corners": 5, "glow": 1 }));
         assert_eq!((corners(&l), l.get().get("fallback")), (json!(5), None));
         write(json!({ "format": 2, "corners": 5, "colors": { "text": "#ffffff" } }));
-        assert_eq!((corners(&l), &l.get()["fallback"]), (json!(0), &json!(true)));
+        assert_eq!((corners(&l), &l.get()["fallback"]), (json!(12), &json!(true)));
         let before = std::fs::read(path(dir.path())).unwrap();
         l.get();
         assert_eq!(std::fs::read(path(dir.path())).unwrap(), before);
         // Damaged: the standard look, and the file is kept aside on the next change.
         std::fs::write(path(dir.path()), "{").unwrap();
-        assert_eq!(corners(&l), 0);
+        assert_eq!(corners(&l), 12);
         l.set(&json!({ "corners": 2 }), true, None).unwrap();
         assert!(dir.path().join("look.json.unreadable").exists());
     }

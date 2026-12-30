@@ -917,14 +917,14 @@ mod tests {
             let corners = call(&core, "look.get", json!({})).await.unwrap()["look"]["corners"].clone();
             (matches!(reaction, Reaction::Answer { refused: true, .. }), corners)
         };
-        assert_eq!(ask(core.clone(), fake.clone()).await, (true, json!(0)));
+        assert_eq!(ask(core.clone(), fake.clone()).await, (true, json!(12)));
         let mut events = core.subscribe();
         // A late event of the reply before, as on a busy computer.
         core.emit("agent.changed", json!({ "change": "updated" }));
         let off = call(&core, "agent.setSwitch", json!({ "group": "look", "on": false })).await.unwrap();
         assert_eq!(off["switches"]["look"], false);
         assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e["type"] == "agent.state"));
-        assert_eq!(ask(core.clone(), fake.clone()).await, (true, json!(0)));
+        assert_eq!(ask(core.clone(), fake.clone()).await, (true, json!(12)));
         allow(&core).await;
         assert_eq!(call(&core, "agent.status", json!({})).await.unwrap()["switches"]["look"], true);
         assert_eq!(ask(core.clone(), fake.clone()).await, (false, json!(8)));

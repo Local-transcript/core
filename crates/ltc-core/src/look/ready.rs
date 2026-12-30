@@ -13,9 +13,10 @@ const NIGHT: [&str; 26] = [
     "#1b1d21", "#ececee", "#ff8a7a", "#0b0c0e", "#2c2f36", "#2c2f36",
 ];
 
-/// (id, name, brand, accent) of the app's earlier presets; the first of those,
-/// "Halftone", is the standard look.
-const PRESETS: [(&str, &str, &str, &str); 3] = [
+/// (id, name, brand, accent) of the app's earlier presets. The standard look is
+/// the oats palette, not one of these.
+const PRESETS: [(&str, &str, &str, &str); 4] = [
+    ("halftone", "Halftone", "#f48ca8", "#ff4e7e"),
     ("sunflower", "Sunflower", "#ffd23f", "#ff6a3d"),
     ("harbour", "Harbour", "#9fd3ff", "#2f6bff"),
     ("meadow", "Meadow", "#c9f27c", "#00b37a"),
@@ -32,6 +33,7 @@ fn night() -> Value {
         ("frame", json!(1)),
         ("shadow.kind", json!("none")),
         ("shadow.depth", json!(0)),
+        ("shadow.color", json!("#000000")),
         ("caps", json!(false)),
         ("dots", json!(false)),
         ("fonts.titles", json!("system")),
@@ -68,32 +70,74 @@ fn text_on(hex: &str) -> &'static str {
     }
 }
 
+/// A black or white made for the old background is made anew; another stays while it can be read.
+fn text_for(background: &str, text: &str, before: &str) -> String {
+    if text != text_on(before) && super::check::contrast(text, background) >= 4.5 {
+        text.to_string()
+    } else {
+        text_on(background).to_string()
+    }
+}
+
+/// Dots made from a brand colour: 38 % darker, or less until the text over them can be read.
+fn dots_from_brand(brand: &str, on_brand: &str) -> String {
+    let mut share = 0.38;
+    while share >= 0.0 {
+        let dots = mix(brand, 0.0, share);
+        if super::check::contrast(on_brand, &dots) >= 4.5 {
+            return dots;
+        }
+        share -= 0.038;
+    }
+    brand.to_string()
+}
+
 /// The standard look with the five values of the older `appearance` setting
 /// (`{brand, accent, depth, halftone, motion}`), derived as the app does it.
 pub(super) fn from_appearance(raw: &Value) -> Value {
-    let mut look = standard();
     let colour = |name: &str| {
         let v = raw.get(name)?.as_str()?;
         let hex = v.strip_prefix('#')?;
         (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| v.to_ascii_lowercase())
     };
-    if let Some(brand) = colour("brand").filter(|b| b != "#f48ca8") {
-        look["colors"]["dots"] = mix(&brand, 0.0, 0.38).into();
+    let brand = colour("brand");
+    let accent = colour("accent");
+    let depth = raw.get("depth").and_then(Value::as_f64);
+    let halftone = raw.get("halftone").and_then(Value::as_bool);
+    let motion = raw.get("motion").and_then(Value::as_bool);
+    // The stored old Halftone default is the new standard look.
+    if brand.as_deref() == Some("#f48ca8")
+        && accent.as_deref() == Some("#ff4e7e")
+        && depth == Some(1.0)
+        && halftone == Some(true)
+        && motion == Some(true)
+    {
+        return standard();
+    }
+    let mut look = standard();
+    if let Some(brand) = brand.filter(|b| b != "#e5eacd") {
+        let on_brand = text_for(&brand, look["colors"]["onBrand"].as_str().unwrap(), look["colors"]["brand"].as_str().unwrap());
+        look["colors"]["dots"] = dots_from_brand(&brand, &on_brand).into();
         look["colors"]["wash"] = mix(&brand, 255.0, 0.9).into();
-        look["colors"]["barMark"] = brand.clone().into();
+        look["colors"]["onBrand"] = on_brand.into();
+        if super::check::contrast(&brand, look["colors"]["bar"].as_str().unwrap()) >= 4.5
+            && super::check::contrast(&brand, look["colors"]["selected"].as_str().unwrap()) >= 4.5
+        {
+            look["colors"]["barMark"] = brand.clone().into();
+        }
         look["colors"]["brand"] = brand.into();
     }
-    if let Some(accent) = colour("accent") {
+    if let Some(accent) = accent {
         look["colors"]["onAccent"] = text_on(&accent).into();
         look["colors"]["accent"] = accent.into();
     }
-    if let Some(depth) = raw.get("depth").and_then(Value::as_f64) {
+    if let Some(depth) = depth {
         look["shadow"]["depth"] = depth.clamp(0.0, 2.0).into();
     }
-    if raw.get("halftone") == Some(&Value::Bool(false)) {
-        look["dots"] = false.into();
+    if let Some(halftone) = halftone {
+        look["dots"] = halftone.into();
     }
-    if raw.get("motion") == Some(&Value::Bool(false)) {
+    if motion == Some(false) {
         look["motion"] = false.into();
     }
     // Onto the format's steps.
@@ -119,15 +163,11 @@ mod tests {
     #[test]
     fn every_ready_made_look_is_complete() {
         let all = all();
-        assert_eq!(all.len(), 5);
+        assert_eq!(all.len(), 6);
         for (id, _, look) in &all {
             assert_eq!(&effective(look), look, "{id}");
-            // The earlier presets keep today's colours: their tinted `wash` puts
-            // the standard, pale `faint` below 4.5:1. Such a pair refuses nothing
-            // while a change leaves it alone.
             let failing: Vec<(String, String)> = unreadable(look).iter().map(|p| (p.text.to_string(), p.on.to_string())).collect();
-            let expected = if ["standard", "night"].contains(id) { vec![] } else { vec![("faint".to_string(), "wash".to_string())] };
-            assert_eq!(failing, expected, "{id}");
+            assert_eq!(failing, Vec::<(String, String)>::new(), "{id}");
         }
         assert_eq!(all[1].2["colors"]["fieldLine"], "#6b707b");
         assert_eq!(all[1].2["colors"]["dotsQuiet"], "#2c2f36");
@@ -139,9 +179,10 @@ mod tests {
         let same = from_appearance(&json!({ "brand": "#F48CA8", "accent": "#ff4e7e", "depth": 1, "halftone": true, "motion": true }));
         assert_eq!(same, standard());
         let look = from_appearance(&json!({ "brand": "#9fd3ff", "accent": "#000080", "depth": 0.6, "halftone": false, "motion": false }));
-        assert_eq!(look["colors"]["dots"], "#63839e");
+        assert_eq!(look["colors"]["dots"], "#759bbb");
         assert_eq!(look["colors"]["wash"], "#f5fbff");
-        assert_eq!(look["colors"]["barMark"], "#9fd3ff");
+        assert_eq!(look["colors"]["onBrand"], "#292929");
+        assert_eq!(look["colors"]["barMark"], "#5b6f00");
         assert_eq!(look["colors"]["onAccent"], "#ffffff");
         assert_eq!((&look["shadow"]["depth"], &look["dots"], &look["motion"]), (&json!(0.5), &json!(false), &json!(false)));
     }

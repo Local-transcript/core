@@ -131,12 +131,12 @@ mod tests {
         assert!(events.try_recv().is_err());
         // partial: false starts from the standard look.
         let whole = call("look.set", json!({ "changes": { "frame": 3 }, "partial": false })).await.unwrap();
-        assert_eq!(whole["look"]["corners"], 0);
+        assert_eq!(whole["look"]["corners"], 12);
         let undone = call("look.undo", json!({})).await.unwrap();
         assert_eq!(undone["look"], set["look"]);
         let id = call("look.save", json!({ "name": "Mine" })).await.unwrap()["id"].clone();
         call("look.rename", json!({ "id": id, "name": "Ours" })).await.unwrap();
-        assert_eq!(call("look.list", json!({})).await.unwrap()[5]["name"], "Ours");
+        assert_eq!(call("look.list", json!({})).await.unwrap()[6]["name"], "Ours");
         assert_eq!(call("look.use", json!({ "id": "night" })).await.unwrap()["name"], "Night");
         call("look.delete", json!({ "id": id })).await.unwrap();
         let mut revs = Vec::new();

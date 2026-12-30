@@ -389,13 +389,13 @@ mod tests {
         // White on yellow: every card pair, the first one named.
         let yellow = merged(&look, &json!({ "colors": { "surface": "#ffff00", "text": "#ffffff" } })).unwrap();
         let pairs = unreadable(&yellow);
-        assert_eq!(pairs.len(), 7, "{pairs:?}");
+        assert_eq!(pairs.len(), 5, "{pairs:?}");
         let why = Refusal::Unreadable(pairs);
         assert_eq!(why.sentence(), "Look not changed: the text on the page would be too hard to read. So would some other text.");
-        assert_eq!(why.data()["pairs"][0]["ratio"], json!(1.0));
+        assert_eq!(why.data()["pairs"][0]["ratio"], json!(1.07));
         assert_eq!(why.data()["pairs"].as_array().unwrap().len(), 3);
         // The dot pairs count only while dots are on.
-        let pale = merged(&look, &json!({ "colors": { "dots": "#101010" } })).unwrap();
+        let pale = merged(&look, &json!({ "dots": true, "colors": { "dots": "#101010" } })).unwrap();
         assert_eq!(unreadable(&pale).len(), 1);
         assert_eq!(unreadable(&merged(&pale, &json!({ "dots": false })).unwrap()), []);
     }
@@ -404,12 +404,12 @@ mod tests {
     fn only_a_pair_the_change_makes_no_better_refuses() {
         let with = |base: &Value, changes: Value| merged(base, &changes).unwrap();
         // Already weak (as after converting an earlier preset).
-        let weak = with(&standard(), json!({ "colors": { "wash": "#f5fbff" } }));
-        assert_eq!(unreadable(&weak).len(), 1);
+        let weak = with(&standard(), json!({ "colors": { "wash": "#c8c8c0" } }));
+        assert_eq!(unreadable(&weak).len(), 2);
         assert_eq!(worsened(&weak, &with(&weak, json!({ "corners": 5 }))), []);
         // Weaker or the same is refused, better is not, even below 4.5.
         assert_eq!(worsened(&weak, &with(&weak, json!({ "colors": { "faint": "#999999" } }))).len(), 4);
-        let better = with(&weak, json!({ "colors": { "faint": "#807d86" } }));
+        let better = with(&weak, json!({ "colors": { "faint": "#5a584c" } }));
         assert!(unreadable(&better).iter().any(|p| p.on == "wash"));
         assert_eq!(worsened(&weak, &better), []);
         // Switching dots on alters the dot pairs.
@@ -449,7 +449,7 @@ mod tests {
     fn reading_is_tolerant_and_keeps_what_it_does_not_know() {
         let newer = json!({ "format": 2, "corners": 99, "glow": 3, "colors": { "page": "#123456", "halo": "x" } });
         let shown = effective(&newer);
-        assert_eq!((&shown["format"], &shown["corners"], &shown["colors"]["page"]), (&json!(1), &json!(0), &json!("#123456")));
+        assert_eq!((&shown["format"], &shown["corners"], &shown["colors"]["page"]), (&json!(1), &json!(12), &json!("#123456")));
         assert!(shown.get("glow").is_none());
         let changed = merged(&newer, &json!({ "corners": 8 })).unwrap();
         assert_eq!((&changed["glow"], &changed["colors"]["halo"]), (&json!(3), &json!("x")));
@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn the_words_name_what_changed() {
         let look = standard();
-        let changes = json!({ "base": "dark", "corners": 14, "shadow": { "kind": "none" }, "fonts": { "text": "system" } });
+        let changes = json!({ "base": "dark", "corners": 14, "shadow": { "kind": "none" }, "fonts": { "text": "jetbrains" } });
         assert_eq!(words(&look, &merged(&look, &changes).unwrap()), ["dark", "corners", "shadow", "fonts"]);
         assert_eq!(words(&look, &look), [""; 0]);
     }
